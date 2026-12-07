@@ -2,10 +2,11 @@
 `stop`, `cancel`, `exit` -- with no IBKR in it, so every rule here is
 testable on hand-built input. Placing the orders is astor.drivers.orders.
 
-    enter SYM [ACCOUNT] l|long|s|short QTY [adn|adu|mkt|lmt PRICE|stp PRICE] [stop PRICE]
+    enter SYM [ACCOUNT] l|long|s|short QTY [adn|adu|mkt|lmt PRICE|stp PRICE] [stop PRICE] [target 2r|PRICE|none]
     buy|sell SYM [ACCOUNT] QTY ...   (enter, the direction in the verb)
     stop SYM [ACCOUNT] PRICE
     stop SYM [ACCOUNT] PART PRICE PART PRICE ...   (PART: 1/2, or a share count)
+    target|tgt SYM [ACCOUNT] 2r|PRICE|none
     cancel SYM [ACCOUNT]
     exit SYM [ACCOUNT] [adn | adu | mkt | lmt PRICE]
 
@@ -38,6 +39,11 @@ EXIT_TYPES = {
     "lmt": "LMT", "lim": "LMT", "limit": "LMT",
 }
 PRICED = ("LMT", "STP")
+
+
+# Every entry with a stop gets a profit taker this many R past the entry
+# unless told otherwise ('target 2r', 'target 15.90', 'target none').
+DEFAULT_TARGET_R = 3.0
 
 
 class CommandError(ValueError):
@@ -109,6 +115,10 @@ class EnterRequest:
     urgent: bool = False
     # 'loss 250': the max loss this entry is sized to, in place of live's
     max_loss: float | None = None
+    # The profit taker: a price, or a multiple of R from the planned entry
+    # to the stop, which live turns into a price. Neither: no target.
+    target: float | None = None
+    target_r: float | None = DEFAULT_TARGET_R
 
     @property
     def action(self) -> str:
@@ -121,7 +131,7 @@ ENTER_USAGE = (
 )
 BUY_SELL_USAGE = (
     "buy|sell SYM [ACCOUNT] [QTY] [stop P] [when|stp P] [limit|lim|lmt P] [urgent|urg] [mkt]"
-    " [loss|maxloss $], or buy|sell SYM [ACCOUNT] orb [MINUTES] [lim P] [loss $]"
+    " [loss|maxloss $] [target|tgt 2r|P|none], or buy|sell SYM [ACCOUNT] orb [MINUTES] [lim P] [loss $] [tgt ...]"
     "  e.g. 'buy NVDA stop 35.99' -- astor sizes it; Adaptive Normal unless told otherwise"
 )
 ORB_MINUTES = 1
@@ -132,6 +142,7 @@ _TRIGGER = ("when", "stp")
 _CAP = ("limit", "lim", "lmt")
 _URGENT = ("urgent", "urg", "adu")
 _LOSS = ("loss", "maxloss")
+_TARGET = ("target", "tgt")
 
 
 def parse_enter(rest: str, direction: str | None = None) -> EnterRequest:
@@ -143,7 +154,8 @@ def parse_enter(rest: str, direction: str | None = None) -> EnterRequest:
     (a stop entry triggering at P), `limit|lim|lmt P` (a cap on the
     entry price), `urgent|urg` (Adaptive Urgent), `mkt` (a plain market
     order), `adn` (Adaptive Normal, the default), `loss|maxloss $`, and
-    `orb [MINUTES]`. A trigger and a cap together make a stop-limit."""
+    `orb [MINUTES]`, `target|tgt 2r|P|none` (the profit taker; 3R when
+    not given). A trigger and a cap together make a stop-limit."""
     usage = ENTER_USAGE if direction is None else BUY_SELL_USAGE
     tokens = rest.split()
     if not tokens:
@@ -189,11 +201,13 @@ def parse_enter(rest: str, direction: str | None = None) -> EnterRequest:
     while i < len(tokens):
         tok = tokens[i].lower()
         nxt = tokens[i + 1] if i + 1 < len(tokens) else None
-        if tok in ("stop",) + _TRIGGER + _CAP + _LOSS:
+        if tok in ("stop",) + _TRIGGER + _CAP + _LOSS + _TARGET:
             if nxt is None:
                 raise CommandError(f"'{tok}' needs a value: '{tok} PRICE'")
             if tok in _LOSS:
                 once("loss", _dollars(nxt), tok)
+            elif tok in _TARGET:
+                once("target", parse_target_value(nxt), tok)
             elif tok == "stop":
                 once("stop", _stop_price(nxt, allow_be=False), tok)
             else:
@@ -225,7 +239,7 @@ def parse_enter(rest: str, direction: str | None = None) -> EnterRequest:
     if qty is not None and loss is not None:
         raise CommandError("a share count and a loss both set the size -- give one")
     if orb is not None and (qty is not None or stop is not None or trigger is not None):
-        raise CommandError("orb sets the size, entry and stop itself -- only lim and loss go with it")
+        raise CommandError("orb sets the size, entry and stop itself -- only lim, loss and target go with it")
     if mkt and (cap is not None or trigger is not None or urgent):
         raise CommandError("mkt is a plain market order -- no limit, stop entry or urgency")
     if urgent and trigger is not None:
@@ -234,6 +248,9 @@ def parse_enter(rest: str, direction: str | None = None) -> EnterRequest:
         raise CommandError("an ORB entry is a stop entry -- urgent is for Adaptive orders")
     if qty is None and orb is None and stop is None:
         raise CommandError("give the protective stop ('stop PRICE') for astor to size from, or a share count")
+    target, target_r = seen.get("target", (None, DEFAULT_TARGET_R))
+    if "target" in seen and target_r is not None and stop is None and orb is None:
+        raise CommandError("a target in R needs the stop R is measured to -- 'stop PRICE', or 'target PRICE'")
 
     if orb is not None or trigger is not None:
         order_type = "STP LMT" if cap is not None else "STP"
@@ -248,7 +265,62 @@ def parse_enter(rest: str, direction: str | None = None) -> EnterRequest:
     return EnterRequest(
         symbol, account, direction, qty or 0, order_type, price, stop, defaulted,
         orb_minutes=orb, cap=cap_, urgent=urgent, max_loss=loss,
+        target=target, target_r=target_r,
     )
+
+
+def parse_target_value(tok: str) -> tuple[float | None, float | None]:
+    """A target as typed: (price, None) for '15.90', (None, R multiple) for
+    '2r' or '2.5R', (None, None) for 'none'."""
+    t = tok.lower()
+    if t == "none":
+        return None, None
+    if t.endswith("r"):
+        try:
+            r = float(t[:-1])
+        except ValueError:
+            raise CommandError(f"target '{tok}' is not a multiple of R (2r, 2.5r)") from None
+        if not math.isfinite(r) or r <= 0:
+            raise CommandError(f"target '{tok}' must be above 0R")
+        return None, r
+    return _price(tok, "target"), None
+
+
+def target_price(direction: str, entry: float, stop: float, r_multiple: float) -> float:
+    """`r_multiple` R past `entry`, R being the distance to `stop`."""
+    r = abs(entry - stop)
+    sign = 1 if direction == "long" else -1
+    return round_to_tick(entry + sign * r_multiple * r)
+
+
+@dataclass(frozen=True)
+class TargetRequest:
+    """`target SYM [ACCOUNT] 2r|PRICE|none`: move the profit taker, or
+    cancel it."""
+
+    symbol: str
+    account: str | None
+    price: float | None
+    r_multiple: float | None
+
+    @property
+    def cancel(self) -> bool:
+        return self.price is None and self.r_multiple is None
+
+
+TARGET_USAGE = "target|tgt SYM [ACCOUNT] 2r|PRICE|none  (moves the profit taker set at entry, or cancels it)"
+
+
+def parse_target(rest: str) -> TargetRequest:
+    tokens = rest.split()
+    if not tokens:
+        raise CommandError(TARGET_USAGE)
+    symbol = _symbol(tokens[0])
+    account, tokens = _split_account(tokens[1:])
+    if len(tokens) != 1:
+        raise CommandError(TARGET_USAGE)
+    price, r = parse_target_value(tokens[0])
+    return TargetRequest(symbol, account, price, r)
 
 
 def _dollars(tok: str) -> float:
@@ -474,7 +546,23 @@ def entry_problems(req: EnterRequest, market: float | None, held: float) -> list
             problems.append(f"stop {req.stop:.2f} is not below the entry ({ref:.2f})")
         if not long and req.stop <= ref:
             problems.append(f"stop {req.stop:.2f} is not above the entry ({ref:.2f})")
+    # A target on the wrong side of the entry or the market fills the
+    # moment the entry does.
+    if req.target is not None:
+        for what, p in (("entry", ref), ("market", market)):
+            if p is not None and ((req.target <= p) if long else (req.target >= p)):
+                problems.append(
+                    f"target {req.target:.2f} is not {'above' if long else 'below'} the {what} ({p:.2f})"
+                )
+                break
     return problems
+
+
+def target_problems(price: float, long: bool, market: float | None) -> list[str]:
+    """A profit taker on the wrong side of the market fills at once."""
+    if market is None or ((price > market) if long else (price < market)):
+        return []
+    return [f"target {price:.2f} is not {'above' if long else 'below'} the market ({market:.2f})"]
 
 
 def stop_problems(prices: list[float], long: bool, market: float | None) -> list[str]:

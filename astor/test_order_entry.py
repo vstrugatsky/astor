@@ -177,7 +177,7 @@ def test_adaptive_priorities() -> None:
     check("adu exit", parse_exit("NVDA reg adu").order_type, "ADU")
     raises("adu takes no price", parse_enter, "NVDA 100 adu 36.10", "long")
     for typ, priority in (("ADN", "Normal"), ("ADU", "Urgent")):
-        parent, _ = entry_orders(parse_enter(f"NVDA 100 {typ} stop 35.99", "long"), "U1234566")
+        parent, _, _ = entry_orders(parse_enter(f"NVDA 100 {typ} stop 35.99", "long"), "U1234566")
         check(f"{typ} entry is Adaptive {priority}",
               (parent.orderType, parent.algoStrategy, parent.algoParams[0].value),
               ("MKT", "Adaptive", priority))
@@ -189,12 +189,12 @@ def test_adaptive_priorities() -> None:
 def test_lmt_entry_works_outside_regular_hours() -> None:
     from astor.drivers.orders import entry_orders
 
-    parent, child = entry_orders(parse_enter("SPCX 20 lmt 170.10 stop 172.01", "short"), "U7654329", in_rth=False)
+    parent, child, _ = entry_orders(parse_enter("SPCX 20 lmt 170.10 stop 172.01", "short"), "U7654329", in_rth=False)
     check("LMT entry works pre-market", (parent.outsideRth, parent.algoStrategy), (True, ""))
-    rth, _ = entry_orders(parse_enter("SPCX 20 lmt 170.10 stop 172.01", "short"), "U7654329")
+    rth, _, _ = entry_orders(parse_enter("SPCX 20 lmt 170.10 stop 172.01", "short"), "U7654329")
     check("in regular hours, an Adaptive limit", (rth.orderType, rth.algoStrategy, rth.lmtPrice), ("LMT", "Adaptive", 170.10))
     check("its stop waits for regular hours", child.outsideRth, False)
-    parent, _ = entry_orders(parse_enter("SPCX 20 stp 170.10", "short"), "U7654329")
+    parent, _, _ = entry_orders(parse_enter("SPCX 20 stp 170.10", "short"), "U7654329")
     check("STP entry waits for the open", parent.outsideRth, False)
 
 
@@ -527,6 +527,237 @@ def test_limit_words_and_partial_sells() -> None:
         check("a fraction on sell points to exit", "exit EWZ 1/5 lim 33" in str(e), True)
     else:
         raise AssertionError("sell with a fraction should be refused")
+
+
+def test_target_grammar() -> None:
+    from astor.core.order_entry import DEFAULT_TARGET_R, parse_target
+
+    r = parse_enter("NVDA stop 35.99", "long")
+    check("3R unless told", (r.target, r.target_r), (None, DEFAULT_TARGET_R))
+    check("3R is the default", DEFAULT_TARGET_R, 3.0)
+    check("tgt 2r", parse_enter("NVDA stop 35.99 tgt 2R", "long").target_r, 2.0)
+    r = parse_enter("NVDA stop 35.99 target 38.504", "long")
+    check("a price, rounded", (r.target, r.target_r), (38.5, None))
+    r = parse_enter("NVDA stop 35.99 target none", "long")
+    check("none", (r.target, r.target_r), (None, None))
+    check("with orb", parse_enter("NVDA orb 5 tgt 2.5r", "long").target_r, 2.5)
+    raises("R with nothing to measure to", parse_enter, "NVDA 100 tgt 2r", "long")
+    check("a price needs no stop", parse_enter("NVDA 100 tgt 40", "long").target, 40.0)
+    raises("not a target", parse_enter, "NVDA stop 35.99 tgt 2x", "long")
+    raises("0R", parse_enter, "NVDA stop 35.99 tgt 0r", "long")
+    raises("twice", parse_enter, "NVDA stop 35.99 tgt 2r target 3r", "long")
+
+    t = parse_target("nvda ira 2r")
+    check("target cmd", (t.symbol, t.account, t.price, t.r_multiple, t.cancel), ("NVDA", "ira", None, 2.0, False))
+    check("tgt price", parse_target("NVDA 38.5").price, 38.5)
+    check("tgt none", parse_target("NVDA none").cancel, True)
+    raises("tgt no value", parse_target, "NVDA")
+
+
+def test_target_is_attached_beside_the_stop() -> None:
+    import asyncio
+    import re
+
+    from astor.drivers.orders import entry_orders
+
+    req = parse_enter("SPCX 20 lmt 170.10 stop 172.01 tgt 165", "short")
+    parent, stop, target = entry_orders(req, "U7654329")
+    check("target: a GTC buy limit for all of it",
+          (target.action, target.orderType, target.lmtPrice, target.tif, target.totalQuantity),
+          ("BUY", "LMT", 165.0, "GTC", 20))
+    check("regular hours only", target.outsideRth, False)
+    _, _, none = entry_orders(parse_enter("SPCX 20 lmt 170.10 stop 172.01 tgt none", "short"), "U7654329")
+    check("none: no target", none, None)
+
+    # 3R from the planned entry: a short stop entry at 30.35, stop 30.50
+    t = asyncio.run(_entry_driver(30.40, 30.39, 30.41).prepare_entry(
+        parse_enter("ARQT 200 stp 30.35 stop 30.50", "short")))
+    check("3R below the trigger", t.target.lmtPrice, 29.9)
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", t.summary)
+    check("shown", "target 29.90 (3R)" in plain, True)
+    # Adaptive: from the market
+    t = asyncio.run(_entry_driver(10.00, 9.99, 10.01).prepare_entry(
+        parse_enter("NVDA 10 stop 9.50 tgt 2r", "long")))
+    check("2R above the market", t.target.lmtPrice, 11.0)
+    t = asyncio.run(_entry_driver(10.00, 9.99, 10.01).prepare_entry(
+        parse_enter("NVDA 10 stop 9.50 tgt 9.90", "long")))
+    check("a target under the entry is refused", isinstance(t, str) and "target 9.90 is not above" in t, True)
+
+
+def test_entry_sends_the_bracket_stop_last() -> None:
+    import asyncio
+    from types import SimpleNamespace as NS
+
+    from astor.drivers.orders import OrderDesk, entry_orders
+
+    placed = []
+
+    def place(contract, order):
+        placed.append(order)
+        return NS(order=order, orderStatus=NS(status="Submitted"), log=[], isDone=lambda: False)
+
+    ib = NS(placeOrder=place, client=NS(getReqId=lambda: 77))
+    desk = OrderDesk(ib, False, lambda *a: None, lambda *a: None)
+    parent, stop, target = entry_orders(parse_enter("NVDA 10 lmt 10 stop 9.5 tgt 11", "long"), "U1")
+    out, pt, ct = asyncio.run(desk.enter(NS(symbol="NVDA"), parent, stop, target))
+    check("ok", out.ok, True)
+    check("entry, target, stop", [o.orderType for o in placed], ["LMT", "LMT", "STP"])
+    check("only the last transmits", [o.transmit for o in placed], [False, False, True])
+    check("both children attached", [o.parentId for o in placed[1:]], [77, 77])
+    check("ct is the stop", ct.order.orderType, "STP")
+    check("ids recorded", "target_order_id" in out.extras, True)
+
+
+def _target_trade(qty: float, price: float, oid: int = -9):
+    from types import SimpleNamespace as NS
+
+    return NS(contract=NS(symbol="XYZ"), orderStatus=NS(status="Submitted", filled=0), log=[],
+              order=NS(account="U1", action="SELL", orderType="LMT", totalQuantity=qty,
+                       lmtPrice=price, tif="GTC", parentId=0, orderId=oid,
+                       algoStrategy="", algoParams=[]))
+
+
+def test_partial_sale_shrinks_the_target() -> None:
+    from astor.core.tracking import TrackedTrade
+    from astor.test_tracking import _live_executor
+
+    ex, trades, sent, state, run = _live_executor(100, [(100, 97.0)])
+    tgt = _target_trade(100, 106.0)
+    trades.append(tgt)
+    out = run(ex.exit_shares(TrackedTrade("XYZ", 100.0, 97.0, account="U1"), 35))
+    check("sold", (out.ok, [o.totalQuantity for o in sent]), (True, [35]))
+    check("stop covers the 65 left", trades[0].order.totalQuantity, 65)
+    check("so does the target", tgt.order.totalQuantity, 65)
+    check("and says so", "target 100@106.00 -> 65" in out.text, True)
+
+
+def test_whole_exit_cancels_the_target_first() -> None:
+    from astor.core.tracking import TrackedTrade
+    from astor.test_tracking import _live_executor
+
+    ex, trades, sent, state, run = _live_executor(100, [(100, 97.0)])
+    tgt = _target_trade(100, 106.0)
+    trades.append(tgt)
+    order = []
+    cancel = ex._cancel
+
+    async def logged(ts):
+        order.append([t.order.orderType for t in ts])
+        return await cancel(ts)
+
+    ex._cancel = logged
+
+    async def flatten(symbol, stops, contract, o, extras):
+        from astor.drivers.orders import Outcome
+        order.append(["exit", [t.order.orderType for t in stops]])
+        return Outcome(True, "sent", extras)
+
+    ex._flatten = flatten
+    out = run(ex.exit(TrackedTrade("XYZ", 100.0, 97.0, account="U1")))
+    check("target cancelled, then the exit with the stop", order, [["LMT"], ["exit", ["STP"]]])
+    check("target gone", tgt.orderStatus.status, "Cancelled")
+    check("said", out.text.startswith("target 100@106.00 cancelled, "), True)
+
+
+def test_profit_takers_are_gtc_limits() -> None:
+    from types import SimpleNamespace as NS
+
+    from astor.drivers.orders import profit_takers
+
+    tgt = _target_trade(10, 12.0, oid=5)
+    day_exit = _target_trade(5, 11.0, oid=6)
+    day_exit.order.tif = "DAY"
+    parent = NS(order=NS(orderId=7, orderType="LMT", action="BUY", tif="DAY", parentId=0))
+    pending = _target_trade(10, 13.0, oid=8)
+    pending.order.parentId = 7
+    check("only the GTC target", profit_takers([tgt, day_exit, parent, pending], "SELL"), [tgt])
+
+
+def _target_driver(held: float, stops: list[tuple[float, float]], target: float | None):
+    """A LiveDriver over test_tracking's fake IBKR: long `held` XYZ in U1,
+    SELL stops of (qty, price), and a profit taker for all of it."""
+    from types import SimpleNamespace as NS
+
+    from astor.core.tracking import SellRuleTracker, TrailTracker
+    from astor.drivers.live import LiveDriver
+    from astor.test_tracking import _live_executor
+
+    ex, trades, sent, state, run = _live_executor(held, stops)
+    for t in trades:
+        t.order.tif = "GTC"
+    if target is not None:
+        trades.append(_target_trade(held, target))
+    ex.ib.managedAccounts = lambda: ["U1"]
+    ex.ib.positions = lambda *a: [NS(contract=NS(symbol="XYZ"), account="U1", position=state["held"])]
+    moved = []
+
+    async def modify(t, price=None, qty=None, lmt=None):
+        moved.append((t.order.orderType, price, qty, lmt))
+        if lmt is not None:
+            t.order.lmtPrice = lmt
+        if price is not None:
+            t.order.auxPrice = price
+        if qty is not None:
+            t.order.totalQuantity = qty
+        return True, ""
+
+    from astor.drivers.orders import OrderDesk
+
+    ex._modify = modify
+    desk = OrderDesk(ex.ib, False, lambda *a: None, lambda *a: None)
+    desk._modify, desk._cancel, desk._report_fill = modify, ex._cancel, ex._report_fill
+    d = LiveDriver.__new__(LiveDriver)
+    d.ib, d.desk, d.executor = ex.ib, desk, ex
+    d.tracker, d.trailer = SellRuleTracker(), TrailTracker()
+
+    async def market(c):
+        return 101.0
+
+    d._market_price = market
+    store = NS(record_alert=lambda *a, **k: None, commit=lambda: None)
+    return d, trades, moved, store, run
+
+
+def test_target_command_moves_or_cancels() -> None:
+    from astor.core.order_entry import parse_target
+
+    d, trades, moved, store, run = _target_driver(100, [(100, 98.0)], 106.0)
+    out = run(d.set_target(parse_target("XYZ 105"), "run", store))
+    check("moved", (moved, trades[-1].order.lmtPrice), ([("LMT", None, None, 105.0)], 105.0))
+    check("said", "target 100@106.00 -> 105.00" in out, True)
+    out = run(d.set_target(parse_target("XYZ 2r"), "run", store))
+    check("R needs the trade", "aren't known to astor" in out, True)
+    d.tracker.track("XYZ", 100.0, 98.0, "U1")
+    run(d.set_target(parse_target("XYZ 2r"), "run", store))
+    check("2R from the original entry and stop", trades[-1].order.lmtPrice, 104.0)
+    out = run(d.set_target(parse_target("XYZ 100.5"), "run", store))
+    check("under the market: refused", "NOT changed: target 100.50 is not above the market" in out, True)
+    run(d.set_target(parse_target("XYZ none"), "run", store))
+    check("none cancels it", trades[-1].orderStatus.status, "Cancelled")
+    out = run(d.set_target(parse_target("XYZ 105"), "run", store))
+    check("none left: not added", "has no target" in out, True)
+
+
+def test_split_stop_retires_the_target() -> None:
+    d, trades, moved, store, run = _target_driver(100, [(100, 98.0)], 106.0)
+
+    async def set_stops(contract, account, side, existing, tranches):
+        from astor.drivers.orders import Outcome
+        return Outcome(True, "stops set")
+
+    d.desk.set_stops = set_stops
+    run(d.set_stop(parse_stop("XYZ 99"), "run", store))
+    check("one price: the target stays", trades[-1].orderStatus.status, "Submitted")
+    out = run(d.set_stop(parse_stop("XYZ 1/2 98 1/2 99"), "run", store))
+    check("split: the target goes first", trades[-1].orderStatus.status, "Cancelled")
+    check("said", "target 100@106.00 cancelled (a split stop retires it); stops set" in out, True)
+
+
+def test_cancel_leaves_the_target() -> None:
+    d, trades, moved, store, run = _target_driver(100, [(100, 98.0)], 106.0)
+    out = run(d.cancel(parse_cancel("XYZ"), "run", store))
+    check("nothing to cancel", "Nothing to cancel" in out, True)
+    check("target kept", trades[-1].orderStatus.status, "Submitted")
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

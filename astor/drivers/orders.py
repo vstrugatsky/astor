@@ -23,6 +23,14 @@ arriving, well under a second when tested.
 A position's protective stop may be several orders -- `stop SYM 1/2 P1 1/2 P2`
 splits it into tranches -- so everything here works on the list of them.
 
+An entry also carries a profit taker: a GTC limit attached beside the stop,
+the pair one-cancels-all at IBKR (a bracket). It lives only as long as the
+stop is one order: splitting the stop, or trailing on more than one rule,
+cancels it -- a target is an offensive exit, trailing a defensive one. A
+whole exit cancels it before anything else, since a limit left working on a
+flat position could open one the other way; a partial sale shrinks it with
+the stops, so the pair never covers more than is held.
+
 The trail exit is IBKR's Adaptive algo on a market order: guaranteed to fill,
 but it works the order inside the spread first rather than taking the far
 side at once -- the point on wide-spread names. Adaptive is regular-hours
@@ -142,6 +150,21 @@ async def fresh_position(ib: IB, symbol: str, account: str) -> float:
     )
 
 
+def profit_takers(working: list[Trade], exit_side: str) -> list[Trade]:
+    """The profit takers on a held position: working GTC limits on the exit
+    side, not counting one attached to an entry that hasn't filled yet.
+    GTC tells a target from astor's own limit exits, which are DAY."""
+    parents = {t.order.orderId for t in working if t.order.orderId}
+    return [
+        t
+        for t in working
+        if t.order.orderType == "LMT"
+        and t.order.action == exit_side
+        and t.order.tif == "GTC"
+        and t.order.parentId not in parents
+    ]
+
+
 def unbound_problem(trades: list[Trade]) -> str | None:
     """Why astor can't act on `trades`, if some aren't its to change: an
     order placed in IBKR Desktop -- a separate login from the gateway's --
@@ -172,11 +195,18 @@ def _fmt_prices(stops: list[Trade]) -> str:
     return ", ".join(f"{t.order.totalQuantity:g}@{t.order.auxPrice:.2f}" for t in stops)
 
 
+def _fmt_targets(targets: list[Trade]) -> str:
+    return ", ".join(f"{t.order.totalQuantity:g}@{t.order.lmtPrice:.2f}" for t in targets)
+
+
 def entry_orders(
     req: EnterRequest, account: str, in_rth: bool = True
-) -> tuple[Order, Order | None]:
-    """The entry, DAY, and the stop loss attached to it, GTC. IBKR holds an
-    attached stop until the entry fills and cancels it with the entry.
+) -> tuple[Order, Order | None, Order | None]:
+    """The entry, DAY, and attached to it the stop loss and the profit
+    taker (`req.target`), both GTC. IBKR holds attached orders until the
+    entry fills and cancels them with it; the two children are one-cancels-
+    all, a fill on either cutting the other. The target fills in regular
+    hours only, like the stop.
 
     A limit is a cap on the price, not a resting order: in regular hours
     it goes as an Adaptive limit -- worked inside the spread, never past
@@ -206,17 +236,26 @@ def entry_orders(
         parent.orderType = req.order_type
         if req.order_type == "STP":
             parent.auxPrice = req.price
+    exit_side = "SELL" if req.action == "BUY" else "BUY"
+    target = None if req.target is None else Order(
+        action=exit_side,
+        totalQuantity=req.qty,
+        orderType="LMT",
+        lmtPrice=req.target,
+        tif="GTC",
+        account=account,
+    )
     if req.stop is None:
-        return parent, None
+        return parent, None, target
     child = Order(
-        action="SELL" if req.action == "BUY" else "BUY",
+        action=exit_side,
         totalQuantity=req.qty,
         orderType="STP",
         auxPrice=req.stop,
         tif="GTC",
         account=account,
     )
-    return parent, child
+    return parent, child, target
 
 
 def exit_order(
@@ -280,27 +319,33 @@ class _OrderBase:
         task.add_done_callback(self._tasks.discard)
 
     async def _modify(
-        self, t: Trade, price: float | None = None, qty: float | None = None
+        self, t: Trade, price: float | None = None, qty: float | None = None,
+        lmt: float | None = None,
     ) -> tuple[bool, str]:
-        """Modify a working order's stop price and/or size; True once IBKR
-        echoes both back."""
+        """Modify a working order's stop price, limit price and/or size; True
+        once IBKR echoes them back."""
         n = len(t.log)
         m = copy.copy(t.order)
         if price is not None:
             m.auxPrice = price
+        if lmt is not None:
+            m.lmtPrice = lmt
         if qty is not None:
             m.totalQuantity = qty
         self.ib.placeOrder(t.contract, m)
-        await _wait_for(
-            lambda: (
-                abs(t.order.auxPrice - m.auxPrice) < 1e-9
+
+        # Only what changed is compared: IBKR's echo of a field never set
+        # (a stop's limit) needn't match the copy's.
+        def echoed() -> bool:
+            return (
+                (price is None or abs(t.order.auxPrice - m.auxPrice) < 1e-9)
+                and (lmt is None or abs(t.order.lmtPrice - m.lmtPrice) < 1e-9)
                 and t.order.totalQuantity == m.totalQuantity
             )
-            or bool(_errors_since(t, n))
-        )
+
+        await _wait_for(lambda: echoed() or bool(_errors_since(t, n)))
         errors = _errors_since(t, n)
-        done = abs(t.order.auxPrice - m.auxPrice) < 1e-9 and t.order.totalQuantity == m.totalQuantity
-        return done and not errors, "; ".join(errors)
+        return echoed() and not errors, "; ".join(errors)
 
     async def _cancel(self, trades: list[Trade]) -> tuple[list[Trade], list[Trade], list[Trade]]:
         """Cancel `trades` and wait for IBKR's answer on each. Returns
@@ -426,6 +471,33 @@ class _OrderBase:
 
     # -- shared by trail and the console: whole and partial exits ---------
 
+    async def _find_targets(self, symbol: str, account: str, exit_side: str) -> list[Trade]:
+        working = working_orders(await self.ib.reqAllOpenOrdersAsync(), symbol, account)
+        return profit_takers(working, exit_side)
+
+    async def drop_targets(self, symbol: str, account: str, exit_side: str) -> Outcome | None:
+        """Cancel the position's profit takers, waiting for IBKR to confirm.
+        None when there were none. Not ok when one filled first -- the
+        position has changed -- or the cancel wasn't confirmed."""
+        targets = await self._find_targets(symbol, account, exit_side)
+        if not targets:
+            return None
+        listed = _fmt_targets(targets)
+        if self.dry_run:
+            return Outcome(True, f"{self._tag()}cancel target {listed}", {"target_cancelled": listed})
+        if why := unbound_problem(targets):
+            return Outcome(False, why)
+        cancelled, filled, stuck = await self._cancel(targets)
+        if filled:
+            return Outcome(False, f"target {_fmt_targets(filled)} FILLED before the cancel -- CHECK THE POSITION")
+        if stuck:
+            return Outcome(False, f"target cancel NOT confirmed ({_fmt_targets(stuck)}) -- CHECK ORDERS")
+        # Filled in part, then cancelled: what's left is held, the stop cut
+        # to match by IBKR -- the caller reads the position fresh.
+        part = [t for t in cancelled if t.orderStatus.filled]
+        note = f" ({', '.join(f'{t.orderStatus.filled:g} filled first' for t in part)})" if part else ""
+        return Outcome(True, f"target {listed} cancelled{note}", {"target_cancelled": listed})
+
     async def _find_stops(self, trade: TrackedTrade) -> tuple[list[Trade], str]:
         """The working stops protecting this position -- one, or several
         tranches -- re-read from IBKR every time: the trader may have moved
@@ -445,24 +517,32 @@ class _OrderBase:
         return await fresh_position(self.ib, trade.symbol, trade.account or "")
 
     async def _whole_exit(self, trade: TrackedTrade, priority: str = ADAPTIVE_PRIORITY) -> Outcome:
+        # The target first: everything after reads the position fresh, so
+        # a part of it filled on the way is not sold twice.
+        action = "SELL" if trade.direction == "long" else "BUY"
+        dropped = await self.drop_targets(trade.symbol, trade.account or "", action)
+        if dropped is not None and not dropped.ok:
+            return Outcome(False, f"NOT exited: {dropped.text}")
+        lead = f"{dropped.text}, " if dropped is not None else ""
         # Stops, then the position, fresh (see exit_shares): a tranche that
         # filled a moment ago would otherwise be sold again. One that fills
         # after this is caught as it is cancelled -- no exit goes out.
         stops, why = await self._find_stops(trade)
         qty = abs(await self._position_size(trade))
         if qty == 0:
-            return Outcome(True, "no position left -- the stop likely filled first")
+            return Outcome(True, f"{lead}no position left -- the stop likely filled first")
         if not stops:
-            return Outcome(False, f"NOT exited: {why}")
-        action = "SELL" if trade.direction == "long" else "BUY"
+            return Outcome(False, f"{lead}NOT exited: {why}")
         extras = {
             "qty": qty,
             "stop_cancelled": stops[0].order.auxPrice if len(stops) == 1
             else [t.order.auxPrice for t in stops],
             "priority": priority,
-        }
+        } | (dropped.extras if dropped is not None else {})
         order = exit_order(action, qty, trade.account or "", "ADN", priority=priority)
-        return await self._flatten(trade.symbol, stops, stops[0].contract, order, extras)
+        out = await self._flatten(trade.symbol, stops, stops[0].contract, order, extras)
+        out.text = lead + out.text
+        return out
 
 
     async def exit_shares(
@@ -480,6 +560,7 @@ class _OrderBase:
         before: dict[int, float] = {}  # stop's order id -> its size before any cut
         done: list[tuple[Trade, float]] = []  # cuts made: (stop, its new size; 0 = cancel)
         cut_text = ""
+        tgt_text = ""
 
         # Cut, then look again with fresh reads, until the stops cover no
         # more than what the sale leaves. A tranche filling between the
@@ -525,8 +606,11 @@ class _OrderBase:
                 for t, q in cuts
             )
             if self.dry_run:
+                tgt_text = self._target_cut_text(
+                    await self._find_targets(trade.symbol, trade.account or "", action), held - n
+                )
                 exit = exit_order(action, n, trade.account or "", order_type, price, priority=priority)
-                return Outcome(True, f"{self._tag()}cut stop {cut_text}, then {describe_order(exit)}",
+                return Outcome(True, f"{self._tag()}cut stop {cut_text}{tgt_text}, then {describe_order(exit)}",
                                {"qty": n, "held": held})
             for t, q in cuts:
                 if q == 0:
@@ -554,8 +638,28 @@ class _OrderBase:
         extras = {"qty": n, "held": held, "stops_before": _fmt_prices(stops), "priority": priority}
         exit = exit_order(action, n, trade.account or "", order_type, price, priority=priority)
         what = describe_order(exit)
+        # The target shrinks to what the sale leaves too: left whole, it and
+        # the sale together are more than held -- the IRA refuses the sale
+        # as a possible short, and in the regular account both could fill.
+        targets = await self._find_targets(trade.symbol, trade.account or "", action)
+        tgt_text = self._target_cut_text(targets, held - n)
         if self.dry_run:
-            return Outcome(True, f"{self._tag()}{what}", extras)
+            return Outcome(True, f"{self._tag()}{tgt_text.lstrip(', ')}{', then ' if tgt_text else ''}{what}", extras)
+        for t in targets:
+            if t.order.totalQuantity <= held - n:
+                continue
+            before.setdefault(t.order.orderId, t.order.totalQuantity)
+            ok, err = await self._modify(t, qty=held - n)
+            if not ok:
+                restored = await self._uncut(done, before)
+                return Outcome(
+                    False,
+                    f"target cut NOT confirmed ({err or 'no answer'}); nothing sold"
+                    + ("" if restored else " -- stops NOT restored, CHECK THE POSITION"),
+                )
+            done.append((t, held - n))
+        if tgt_text:
+            extras["target_cut"] = tgt_text.lstrip(", ")
 
         # The sale
         contract = copy.copy(stops[0].contract)
@@ -568,7 +672,8 @@ class _OrderBase:
             self._spawn(self._report_fill(trade.symbol, sale))
             return Outcome(
                 True,
-                f"stop cut {cut_text}, {what} sent" if done else f"{what} sent",
+                (f"stop cut {cut_text}{tgt_text}, {what} sent" if cut_text
+                 else f"{tgt_text.lstrip(', ')}, {what} sent" if tgt_text else f"{what} sent"),
                 extras | {"exit_order_id": sale.order.orderId},
             )
         if not sale.isDone():
@@ -588,8 +693,16 @@ class _OrderBase:
             extras,
         )
 
+    @staticmethod
+    def _target_cut_text(targets: list[Trade], keep: float) -> str:
+        cut = [t for t in targets if t.order.totalQuantity > keep]
+        return "".join(
+            f", target {t.order.totalQuantity:g}@{t.order.lmtPrice:.2f} -> {keep:g}" for t in cut
+        )
+
     async def _uncut(self, done: list[tuple[Trade, float]], before: dict[int, float]) -> bool:
-        """Put the stops `exit_shares` cut back to their old sizes."""
+        """Put the stops and targets `exit_shares` cut back to their old
+        sizes. Only stops are ever cancelled outright."""
         ok = True
         for t, q in done:
             size = before[t.order.orderId]
@@ -646,23 +759,29 @@ class OrderDesk(_OrderBase):
     this sends and confirms."""
 
     async def enter(
-        self, contract: Contract, parent: Order, child: Order | None
+        self, contract: Contract, parent: Order, child: Order | None, target: Order | None = None
     ) -> tuple[Outcome, Trade | None, Trade | None]:
         what = describe_order(parent) + (
             f", stop {describe_order(child)}" if child else ""
-        )
+        ) + (f", target {describe_order(target)}" if target else "")
         if self.dry_run:
             return Outcome(True, f"{self._tag()}send {what}"), None, None
-        if child is not None:
-            # Held back until the child is sent, so the entry can't fill
-            # without its stop attached.
+        children = [o for o in (target, child) if o is not None]
+        if children:
+            # Held back until the last child is sent, so the entry can't
+            # fill without its stop attached. The stop goes last: it is the
+            # one that must be there.
             parent.orderId = self.ib.client.getReqId()
             parent.transmit = False
-            child.parentId = parent.orderId
-            child.transmit = True
+            for o in children:
+                o.parentId = parent.orderId
+                o.transmit = False
+            children[-1].transmit = True
         pt = self.ib.placeOrder(contract, parent)
-        ct = self.ib.placeOrder(contract, child) if child is not None else None
-        sent = [pt] + ([ct] if ct else [])
+        placed = [self.ib.placeOrder(contract, o) for o in children]
+        ct = placed[-1] if child is not None else None
+        tt = placed[0] if target is not None else None
+        sent = [pt] + placed
 
         def settled() -> bool:
             return all(t.orderStatus.status in _WORKING + ("Filled",) or t.isDone() for t in sent)
@@ -671,6 +790,8 @@ class OrderDesk(_OrderBase):
         extras = {"entry_order_id": pt.order.orderId}
         if ct is not None:
             extras["stop_order_id"] = ct.order.orderId
+        if tt is not None:
+            extras["target_order_id"] = tt.order.orderId
         errors = [e for t in sent for e in _errors_since(t, 0)]
         live = [t.orderStatus.status in _WORKING + ("Filled",) for t in sent]
         if all(live):
@@ -744,6 +865,22 @@ class OrderDesk(_OrderBase):
         if problems:
             return Outcome(False, f"stops {before} -> {target}: {'; '.join(problems)} -- CHECK ORDERS", extras)
         return Outcome(True, f"stops {before} -> {target}", extras)
+
+    async def move_targets(self, targets: list[Trade], price: float) -> Outcome:
+        before = _fmt_targets(targets)
+        extras = {"before": before, "after": price}
+        if self.dry_run:
+            return Outcome(True, f"{self._tag()}move target {before} -> {price:.2f}", extras)
+        failed = []
+        for t in targets:
+            if abs(t.order.lmtPrice - price) < 1e-9:
+                continue
+            ok, errors = await self._modify(t, lmt=price)
+            if not ok:
+                failed.append(f"still {t.order.lmtPrice:.2f}" + (f": {errors}" if errors else ""))
+        if failed:
+            return Outcome(False, f"target move {before} -> {price:.2f} NOT confirmed ({'; '.join(failed)})", extras)
+        return Outcome(True, f"target {before} -> {price:.2f}", extras)
 
     async def cancel(self, trades: list[Trade]) -> Outcome:
         listed = "; ".join(describe_order(t.order) for t in trades)

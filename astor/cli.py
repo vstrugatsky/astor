@@ -55,6 +55,7 @@ from astor.core.order_entry import (
     parse_enter,
     parse_exit,
     parse_stop,
+    parse_target,
 )
 from astor.core.scanner import Scanner
 from astor.core.setups import ALL_SETUPS, SETUPS_BY_NAME, pace_label, rev_rvol_threshold
@@ -1180,12 +1181,14 @@ _CONSOLE_COMMANDS = (
     "'positions', 'trades', 'mute', 'unmute', 'pause SETUP SYM1,SYM2', 'resume [SETUP] SYM1,SYM2', "
     "'list', 'quit'.\n"
     "Orders ([ACCOUNT] = ira/reg/ID): "
-    "'buy|sell SYM [ACCOUNT] [QTY] stop P [when P] [lim P] [urgent] [mkt] [loss $]' "
+    "'buy|sell SYM [ACCOUNT] [QTY] stop P [when P] [lim P] [urgent] [mkt] [loss $] [tgt 2r|P|none]' "
     "(no QTY: astor sizes it from the stop and the max loss; Adaptive Normal unless "
-    "told otherwise; when = a stop entry, lim = a price cap, both = stop-limit), "
+    "told otherwise; when = a stop entry, lim = a price cap, both = stop-limit; "
+    "a profit taker at 3R unless tgt says otherwise), "
     "'buy|sell SYM [ACCOUNT] orb [MINUTES] [lim P] [loss $]' (opening-range break), "
     "'enter SYM [ACCOUNT] l|s QTY ...' (the same, direction spelled out), "
     "'stop SYM [ACCOUNT] P', 'stop SYM 1/2 P1 1/2 P2' or 'stop SYM be', "
+    "'target|tgt SYM [ACCOUNT] 2r|P|none' (moves or cancels the target), "
     "'cancel SYM [ACCOUNT]', 'exit SYM [ACCOUNT] [SHARES|1/3] [adn|adu|mkt|lim P]'."
 )
 
@@ -1194,6 +1197,8 @@ _ORDER_PARSERS = {
     "buy": lambda rest: parse_enter(rest, "long"),
     "sell": lambda rest: parse_enter(rest, "short"),
     "stop": parse_stop,
+    "target": parse_target,
+    "tgt": parse_target,
     "cancel": parse_cancel,
     "exit": parse_exit,
 }
@@ -1297,6 +1302,8 @@ async def _live_console(
                 print(f"  {await driver.send_entry(ticket, scanner, run_id, store)}")
             elif cmd == "stop":
                 print(f"  {await driver.set_stop(req, run_id, store)}")
+            elif cmd in ("target", "tgt"):
+                print(f"  {await driver.set_target(req, run_id, store)}")
             elif cmd == "cancel":
                 print(f"  {await driver.cancel(req, run_id, store)}")
             else:

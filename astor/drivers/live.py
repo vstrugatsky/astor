@@ -41,10 +41,13 @@ from astor.core.order_entry import (
     EnterRequest,
     StopRequest,
     SymbolRequest,
+    TargetRequest,
     entry_problems,
     is_ira,
     resolve_account,
     stop_problems,
+    target_price,
+    target_problems,
     tranche_sizes,
 )
 from astor.core.scanner import Scanner
@@ -76,6 +79,7 @@ from astor.drivers.orders import (
     entry_orders,
     exit_order,
     fresh_position,
+    profit_takers,
     protective_stops,
     unbound_problem,
     working_orders,
@@ -552,6 +556,10 @@ def _fmt_stops(stops: list) -> str:
     return ", ".join(f"{t.order.totalQuantity:g}@{t.order.auxPrice:.2f}" for t in stops)
 
 
+def _fmt_targets(targets: list) -> str:
+    return ", ".join(f"{t.order.totalQuantity:g}@{t.order.lmtPrice:.2f}" for t in targets)
+
+
 @dataclass
 class EntryTicket:
     """An `enter` checked and built, waiting on the trader's go-ahead."""
@@ -562,6 +570,7 @@ class EntryTicket:
     parent: Order
     child: Order | None
     summary: str
+    target: Order | None = None
 
 
 # How much worse a fill has to be before the position shrinks by a whole
@@ -1206,6 +1215,15 @@ class LiveDriver:
         plan = await self._fix_levels(symbol, account, plan or ExitPlan())
         if isinstance(plan, str):
             return plan
+        # More than one rule is managing the exit: a target, an offensive
+        # exit, doesn't sit with a defensive one -- it goes.
+        dropped_note = ""
+        if len(plan.legs) > 1:
+            dropped = await self.executor.drop_targets(symbol, account, "SELL" if held > 0 else "BUY")
+            if dropped is not None:
+                if not dropped.ok:
+                    return f"trail not started: {dropped.text}"
+                dropped_note = f"; {dropped.text}"
         self.tracker.untrack(symbol, account)
         close = await self._session_close(symbol)
         eod_exit = _minute_before(self.session, close) if close else None
@@ -1220,7 +1238,7 @@ class LiveDriver:
             f"{trade.direction}: entry {entry:.2f} stop {stop:.2f} "
             f"{_r_text(entry, trade.r)} (1R target {trade.target_1r:.2f}) [{account}]; "
             + ("" if plan.is_default else f"{_plan_text(trade)}; ")
-            + f"{_eod_text(trade, close, 'exits')}{mode}{_ANSI_RESET}"
+            + f"{_eod_text(trade, close, 'exits')}{dropped_note}{mode}{_ANSI_RESET}"
             + _start_lines(trade, closes)
         )
 
@@ -1661,6 +1679,17 @@ class LiveDriver:
                 return f"No {'ask' if long else 'bid'} for {req.symbol} -- give the price: '... lmt PRICE'."
             req = dataclasses.replace(req, order_type="LMT", price=round(far, 4))
             notes.append(f"limit at the {'ask' if long else 'bid'}")
+        # The target in R becomes a price, R measured from the planned
+        # entry -- the order's own price, else the market now. A fill a few
+        # cents off moves 3R by the same few cents; it isn't re-priced.
+        if req.target_r is not None:
+            planned = req.price if req.price is not None else market
+            if req.stop is not None and planned is not None:
+                req = dataclasses.replace(
+                    req, target=target_price(req.direction, planned, req.stop, req.target_r)
+                )
+            elif req.stop is not None:
+                notes.append(_bold("no market price -- no target"))
         held = self._held(req.symbol, account)
         problems = entry_problems(req, market, held)
         if problems:
@@ -1683,7 +1712,7 @@ class LiveDriver:
         if req.order_type == "LMT" and req.urgent and not in_rth:
             notes.append("urgent is for regular hours -- a plain limit now")
 
-        parent, child = entry_orders(req, account, in_rth)
+        parent, child, target = entry_orders(req, account, in_rth)
         if market is None:
             notes.append("no market price -- side checks skipped")
         if half is None:
@@ -1736,22 +1765,27 @@ class LiveDriver:
             "STP": f"STP {parent.auxPrice:.2f}",
             "STP LMT": f"STP {parent.auxPrice:.2f} LMT {parent.lmtPrice:.2f}",
         }.get(req.order_type, req.order_type)
+        if target is not None:
+            r_label = f" ({req.target_r:g}R)" if req.target_r is not None else ""
+            stop += f", target {_bold(f'{target.lmtPrice:.2f}')}{r_label}"
+        elif child is not None:
+            stop += ", no target"
         mkt = f"  [market {market:.2f}]" if market is not None else ""
         summary = (
             f"{_bold(req.symbol)} {req.direction} {_bold(f'{req.qty:g}')} {kind}{stop}{size}"
             f"  [{_account_tag(account).strip(' []')}]{mkt}" + (f"  ({'; '.join(notes)})" if notes else "")
         )
-        return EntryTicket(req, account, contract, parent, child, summary)
+        return EntryTicket(req, account, contract, parent, child, summary, target)
 
     async def send_entry(
         self, ticket: EntryTicket, scanner: Scanner, run_id: str, store: TriggerStore
     ) -> str:
         req = ticket.req
-        outcome, pt, ct = await self.desk.enter(ticket.contract, ticket.parent, ticket.child)
+        outcome, pt, ct = await self.desk.enter(ticket.contract, ticket.parent, ticket.child, ticket.target)
         self._record_order(
             store, run_id, "order_enter", req.symbol, req.direction, req.price or 0.0, outcome,
             {"account": ticket.account, "qty": req.qty, "order_type": req.order_type,
-             "price": req.price, "stop": req.stop,
+             "price": req.price, "stop": req.stop, "target": req.target, "target_r": req.target_r,
              # the cap on the fill, for the trades report: a limit's price,
              # a stop-limit's limit
              "limit": req.price if req.order_type == "LMT" else req.cap},
@@ -1887,10 +1921,80 @@ class LiveDriver:
         problems = stop_problems(prices, long, await self._market_price(contract))
         if problems:
             return "NOT changed: " + "; ".join(problems)
+        # A new stop isn't one-cancels-all with the target, so the two could
+        # both fill; a split stop retires the target anyway. Both go first.
+        dropped = None
+        if held and profit_takers(working, exit_side):
+            if not stops:
+                return (f"{sym} has a target but no stop -- a stop placed now wouldn't cancel with it."
+                        f" 'target {sym} none' first.")
+            if len(tranches) > 1:
+                dropped = await self.desk.drop_targets(sym, account, exit_side)
+                if dropped is not None and not dropped.ok:
+                    return _order_line(sym, dropped)
         outcome = await self.desk.set_stops(contract, account, exit_side, stops, tranches)
+        if dropped is not None:
+            outcome.text = f"{dropped.text} (a split stop retires it); {outcome.text}"
         self._record_order(
             store, run_id, "order_stop", sym, "long" if long else "short", prices[0], outcome,
             {"account": account, "tranches": tranches},
+        )
+        return _order_line(sym, outcome)
+
+    async def set_target(self, req: TargetRequest, run_id: str, store: TriggerStore) -> str:
+        """Move the profit taker set at entry, or cancel it ('none'). One
+        can't be added where there is none yet: it would have to join a
+        stop already working as one-cancels-all, untried at IBKR."""
+        sym = req.symbol
+        open_trades = await self.ib.reqAllOpenOrdersAsync()
+        try:
+            account = self._account_for(req.account, sym, open_trades)
+        except CommandError as e:
+            return str(e)
+        working = working_orders(open_trades, sym, account)
+        held = self._held(sym, account)
+        if held:
+            long = held > 0
+            targets = profit_takers(working, "SELL" if long else "BUY")
+            entry = stop = None
+            if (known := self._known_trade(sym, account)) is not None:
+                entry, stop = known.entry, known.stop
+        else:
+            # before the fill: the target attached to the pending entry
+            parents = {t.order.orderId: t for t in working if t.order.orderId}
+            kids = [t for t in working if t.order.parentId in parents]
+            targets = [t for t in kids if t.order.orderType == "LMT"]
+            if not targets:
+                return f"No {sym} position, and no pending entry with a target, in {account}."
+            long = targets[0].order.action == "SELL"
+            parent = parents[targets[0].order.parentId].order
+            entry = next((p for p in (parent.lmtPrice, parent.auxPrice)
+                          if p is not None and 0 < p < 1e300), None)
+            stop = next((t.order.auxPrice for t in kids if t.order.orderType == "STP"), None)
+        if not targets:
+            return (f"{sym} has no target. One is set at entry ('buy ... target 2r'); adding one"
+                    " to an open trade isn't supported yet.")
+        if why := self._unbound(targets):
+            return why
+        direction = "long" if long else "short"
+        if req.cancel:
+            outcome = await self.desk.cancel(targets)
+            price = 0.0
+        else:
+            price = req.price
+            if req.r_multiple is not None:
+                if entry is None or stop is None:
+                    return f"{sym}'s entry and stop aren't known to astor -- give the target as a price."
+                price = target_price(direction, entry, stop, req.r_multiple)
+            problems = target_problems(price, long, await self._market_price(targets[0].contract))
+            if problems:
+                return "NOT changed: " + "; ".join(problems)
+            outcome = await self.desk.move_targets(targets, price)
+            if req.r_multiple is not None:
+                outcome.text += f" ({req.r_multiple:g}R)"
+        self._record_order(
+            store, run_id, "order_target", sym, direction, price, outcome,
+            {"account": account, "r_multiple": req.r_multiple, "cancel": req.cancel},
         )
         return _order_line(sym, outcome)
 
@@ -1905,7 +2009,9 @@ class LiveDriver:
             return str(e)
         working = working_orders(open_trades, sym, account)
         held = self._held(sym, account)
-        keep = protective_stops(working, "SELL" if held > 0 else "BUY") if held else []
+        side = "SELL" if held > 0 else "BUY"
+        # the stops and the target stay: 'target SYM none' cancels a target
+        keep = protective_stops(working, side) + profit_takers(working, side) if held else []
         targets = [t for t in working if t not in keep]
         ids = {t.order.orderId for t in targets if t.order.orderId}
         targets = [t for t in targets if t.order.parentId not in ids]
@@ -1962,6 +2068,10 @@ class LiveDriver:
             ("cancels the stops " + _fmt_stops(stops)) if whole and stops
             else f"cuts the stops by {n}" if stops else _accent("no stop", _ANSI_RED)
         )
+        targets = profit_takers(working, "SELL" if long else "BUY")
+        if targets:
+            stop_text += (f"; cancels the target {_fmt_targets(targets)}" if whole
+                          else f"; cuts the target to {abs(held) - n:g}")
         tracked = [t for t in self._trades_on(sym, account)]
         summary = (
             f"{_bold(sym)} {'long' if long else 'short'}: {verb} {_bold(f'{n:g}')}"
@@ -1982,13 +2092,26 @@ class LiveDriver:
         account, long, stops, working = plan.account, plan.long, plan.stops, plan.working
         if not plan.whole:
             return await self._exit_part(sym, account, long, plan.n, req, run_id, store)
-        contract = stops[0].contract if stops else await self._contract(sym)
+        # The target first, then everything read again: a target left on a
+        # flat position could open one the other way, and a part of it
+        # filled on the way changes what is left to sell.
+        dropped = await self.desk.drop_targets(sym, account, "SELL" if long else "BUY")
+        if dropped is not None:
+            if not dropped.ok:
+                return _order_line(sym, dropped)
+            if not self.desk.dry_run:
+                plan = await self.plan_exit(dataclasses.replace(req, account=account))
+                if isinstance(plan, str):
+                    return f"{_order_line(sym, dropped)}; {plan}"
+                stops, working = plan.stops, plan.working
         if contract is None:
             return f"IBKR doesn't know {sym}."
         order = exit_order(
             "SELL" if long else "BUY", plan.n, account, req.order_type, req.price
         )
         outcome = await self.desk.exit(sym, contract, stops, order)
+        if dropped is not None:
+            outcome.text = f"{dropped.text}, {outcome.text}"
         if outcome.ok and not self.desk.dry_run and self.untrack(sym, account):
             outcome.text += "; tracking ended"
         others = [t for t in working if t not in stops]
@@ -2060,6 +2183,11 @@ class LiveDriver:
             ) or _accent("NONE", _ANSI_RED)
             if stops and covered < abs(p.position):
                 stop_text += _accent(f" ({abs(p.position) - covered:g} unprotected)", _ANSI_RED)
+            targets = profit_takers(
+                working_orders(open_trades, sym, p.account), "SELL" if long else "BUY"
+            )
+            if targets:
+                stop_text += f"  tgt {_fmt_targets(targets)}"
             rules = [
                 name for name, book in (("trail", self.trailer), ("track", self.tracker))
                 if (sym, p.account) in book.trades
