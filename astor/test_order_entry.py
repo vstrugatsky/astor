@@ -631,6 +631,37 @@ def test_partial_sale_shrinks_the_target() -> None:
     check("and says so", "target 100@106.00 -> 65" in out.text, True)
 
 
+def test_partial_sale_squeezes_the_target_for_the_ira() -> None:
+    """QNT, 2026-12-07: stop 6 + target 6 + SELL 3 on 9 held, refused in
+    the IRA as a possible short. When the sale goes in, the working sells
+    and it come to no more than held; after, both are back to what's left."""
+    from astor.core.tracking import TrackedTrade
+    from astor.test_tracking import _live_executor
+
+    ex, trades, sent, state, run = _live_executor(9, [(9, 49.93)])
+    tgt = _target_trade(9, 53.19)
+    trades.append(tgt)
+    place = ex.ib.placeOrder
+    at_sale = []
+
+    def ira_check(contract, order):
+        at_sale.append(sum(t.order.totalQuantity for t in trades) + order.totalQuantity)
+        return place(contract, order)
+
+    ex.ib.placeOrder = ira_check
+    out = run(ex.exit_shares(TrackedTrade("XYZ", 50.8, 49.93, account="U1"), 3))
+    check("sold", (out.ok, [o.totalQuantity for o in sent]), (True, [3]))
+    check("stop 5 + target 1 + sale 3: not over the 9 held", at_sale, [9])
+    check("then both back to the 6 left", (trades[0].order.totalQuantity, tgt.order.totalQuantity), (6, 6))
+
+    ex, trades, sent, state, run = _live_executor(4, [(4, 49.93)])
+    tgt = _target_trade(4, 53.19)
+    trades.append(tgt)
+    out = run(ex.exit_shares(TrackedTrade("XYZ", 50.8, 49.93, account="U1"), 3))
+    check("one share left: no room for both, the target goes",
+          (out.ok, tgt.orderStatus.status, trades[0].order.totalQuantity), (True, "Cancelled", 1))
+
+
 def test_whole_exit_cancels_the_target_first() -> None:
     from astor.core.tracking import TrackedTrade
     from astor.test_tracking import _live_executor

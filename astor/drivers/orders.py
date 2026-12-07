@@ -29,7 +29,8 @@ stop is one order: splitting the stop, or trailing on more than one rule,
 cancels it -- a target is an offensive exit, trailing a defensive one. A
 whole exit cancels it before anything else, since a limit left working on a
 flat position could open one the other way; a partial sale shrinks it with
-the stops, so the pair never covers more than is held.
+the stops, so the pair never covers more than is held -- squeezed down for
+the moment the sale goes in, which the IRA would otherwise refuse.
 
 The trail exit is IBKR's Adaptive algo on a market order: guaranteed to fill,
 but it works the order inside the spread first rather than taking the far
@@ -642,26 +643,49 @@ class _OrderBase:
         extras = {"qty": n, "held": held, "stops_before": _fmt_prices(stops), "priority": priority}
         exit = exit_order(action, n, trade.account or "", order_type, price, priority=priority)
         what = describe_order(exit)
-        # The target shrinks to what the sale leaves too: left whole, it and
-        # the sale together are more than held -- the IRA refuses the sale
-        # as a possible short, and in the regular account both could fill.
+        # The target. IBKR refuses a sale that, with the sell orders working,
+        # comes to more than is held -- one-cancels-all or not: QNT,
+        # 2026-12-07, stop 6 + target 6 + sale 3 on 9 held, refused in the
+        # IRA. A size raised later isn't checked, so the stop and target
+        # squeeze into what the sale leaves -- the stop all of it but one
+        # share, the target that one -- and go back up once IBKR has the
+        # sale: as one-cancels-all they never sell more than it leaves. With
+        # one share left there's no room for both, and the target goes.
         targets = await self._find_targets(trade.symbol, trade.account or "", action)
-        tgt_text = self._target_cut_text(targets, held - n)
+        left = held - n
+        squeeze = len(targets) == 1 and len(stops) == 1 and left >= 2
+        stop_size = stops[0].order.totalQuantity
+        if squeeze:
+            t = targets[0]
+            tgt_text = (f", target {t.order.totalQuantity:g}@{t.order.lmtPrice:.2f} -> {left:g}"
+                        f" (stop {min(stop_size, left - 1):g} + target 1 while the sale goes in)")
+        elif targets:
+            tgt_text = f", target {_fmt_targets(targets)} cancelled"
         if self.dry_run:
             return Outcome(True, f"{self._tag()}{tgt_text.lstrip(', ')}{', then ' if tgt_text else ''}{what}", extras)
-        for t in targets:
-            if t.order.totalQuantity <= held - n:
-                continue
-            before.setdefault(t.order.orderId, t.order.totalQuantity)
-            ok, err = await self._modify(t, qty=held - n)
-            if not ok:
+        if squeeze:
+            for t, q in ((stops[0], left - 1), (targets[0], 1)):
+                if t.order.totalQuantity <= q:
+                    continue
+                before.setdefault(t.order.orderId, t.order.totalQuantity)
+                ok, err = await self._modify(t, qty=q)
+                if not ok:
+                    restored = await self._uncut(done, before)
+                    return Outcome(
+                        False,
+                        f"squeeze for the sale NOT confirmed ({err or 'no answer'}); nothing sold"
+                        + ("" if restored else " -- stops NOT restored, CHECK THE POSITION"),
+                    )
+                done.append((t, q))
+        elif targets:
+            cancelled, filled, stuck = await self._cancel(targets)
+            if filled or stuck:
                 restored = await self._uncut(done, before)
                 return Outcome(
                     False,
-                    f"target cut NOT confirmed ({err or 'no answer'}); nothing sold"
-                    + ("" if restored else " -- stops NOT restored, CHECK THE POSITION"),
+                    f"target {'FILLED before the cancel' if filled else 'cancel NOT confirmed'}; nothing sold"
+                    + ("" if restored else " -- stops NOT restored") + " -- CHECK THE POSITION",
                 )
-            done.append((t, held - n))
         if tgt_text:
             extras["target_cut"] = tgt_text.lstrip(", ")
 
@@ -674,6 +698,8 @@ class _OrderBase:
         )
         if sale.orderStatus.status in _WORKING + ("Filled",):
             self._spawn(self._report_fill(trade.symbol, sale))
+            if squeeze:
+                tgt_text += await self._unsqueeze(stops[0], stop_size, targets[0], left)
             return Outcome(
                 True,
                 (f"stop cut {cut_text}{tgt_text}, {what} sent" if cut_text
@@ -696,6 +722,21 @@ class _OrderBase:
             + ("stops restored" if restored else "stops NOT restored -- CHECK THE POSITION"),
             extras,
         )
+
+    async def _unsqueeze(self, stop: Trade, stop_size: float, target: Trade, left: float) -> str:
+        """Stop and target back up after the sale: the stop first, it's the
+        protection. Not where either has filled meanwhile -- the position
+        is no longer what the sizes were worked out from."""
+        if any(t.orderStatus.status not in _WORKING or getattr(t.orderStatus, "filled", 0)
+               for t in (stop, target)):
+            return " -- stop or target filled during the sale, NOT raised back: CHECK THE POSITION"
+        failed = []
+        for t, q, name in ((stop, stop_size, "stop"), (target, left, "target")):
+            if t.order.totalQuantity < q:
+                ok, err = await self._modify(t, qty=q)
+                if not ok:
+                    failed.append(f"{name} still {t.order.totalQuantity:g}" + (f": {err}" if err else ""))
+        return f" -- NOT raised back ({'; '.join(failed)}): CHECK ORDERS" if failed else ""
 
     @staticmethod
     def _target_cut_text(targets: list[Trade], keep: float) -> str:
