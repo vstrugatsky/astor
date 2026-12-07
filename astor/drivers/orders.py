@@ -326,6 +326,10 @@ class _OrderBase:
         once IBKR echoes them back."""
         n = len(t.log)
         m = copy.copy(t.order)
+        # A bracket's children went in untransmitted, all but the last, and
+        # a copy that keeps that is only staged at IBKR: never sent, never
+        # echoed.
+        m.transmit = True
         if price is not None:
             m.auxPrice = price
         if lmt is not None:

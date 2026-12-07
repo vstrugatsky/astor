@@ -2174,6 +2174,7 @@ class LiveDriver:
                 if isinstance(plan, str):
                     return f"{_order_line(sym, dropped)}; {plan}"
                 stops, working = plan.stops, plan.working
+        contract = stops[0].contract if stops else await self._contract(sym)
         if contract is None:
             return f"IBKR doesn't know {sym}."
         order = exit_order(

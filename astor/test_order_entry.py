@@ -760,6 +760,50 @@ def test_cancel_leaves_the_target() -> None:
     check("target kept", trades[-1].orderStatus.status, "Submitted")
 
 
+def test_whole_exit_command_drops_the_target_then_sells() -> None:
+    """ARQQ, 2026-12-07: the console's whole `exit` with a target working
+    crashed after cancelling it -- the contract was never read."""
+    d, trades, moved, store, run = _target_driver(100, [(100, 98.0)], 106.0)
+
+    async def rth(sym):
+        return True
+
+    sold = []
+
+    async def exit_(symbol, contract, stops, order):
+        from astor.drivers.orders import Outcome
+        sold.append((symbol, contract, [t.order.auxPrice for t in stops], order.totalQuantity))
+        return Outcome(True, f"SELL {order.totalQuantity:g}")
+
+    d._in_rth, d.desk.exit, d.untrack = rth, exit_, lambda *a: False
+    out = run(d.exit_position(parse_exit("XYZ"), "run", store))
+    check("target cancelled first", trades[-1].orderStatus.status, "Cancelled")
+    check("then all of it sold, the stop with it", sold, [("XYZ", trades[0].contract, [98.0], 100)])
+    check("both said", ("100@106.00" in out, "SELL 100" in out), (True, True))
+
+
+def test_modify_transmits_a_bracket_child() -> None:
+    """ARQQ, 2026-12-07: 'tgt ARQQ 22.42' was never confirmed. The target
+    went in with transmit=False as a bracket child, and a modify copying
+    that is only staged at IBKR, never sent."""
+    from types import SimpleNamespace as NS
+
+    from astor.drivers.orders import OrderDesk
+
+    t = NS(contract=NS(symbol="XYZ"), log=[], orderStatus=NS(status="Submitted"),
+           order=NS(orderType="LMT", lmtPrice=22.72, auxPrice=0.0, totalQuantity=10, transmit=False))
+
+    def place(contract, m):
+        if m.transmit:
+            t.order = m
+
+    desk = OrderDesk(NS(placeOrder=place), False, lambda *a: None, lambda *a: None)
+    import asyncio
+
+    ok, _ = asyncio.run(desk._modify(t, lmt=22.42))
+    check("sent and echoed", (ok, t.order.lmtPrice), (True, 22.42))
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 
