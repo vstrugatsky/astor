@@ -62,8 +62,11 @@ def session_is_complete(session: date, now_et: datetime) -> bool:
 # rather than loaded with zeroed volatility -- which would silently disable the
 # filters instead of failing visibly.
 REQUIRED_LEVEL_KEYS = {
-    "session", "pdh", "pdl", "adr_pct", "prev_close", "adr_sessions", "adv",
+    "session", "pdh", "pdl", "adr_pct", "prev_close", "adr_sessions", "adv", "closes",
 }
+
+# Daily closes kept for moving-average alerts (astor.core.price_alerts.MA_MAX)
+MA_CLOSES = 50
 
 # Matches the YYYYMMDD embedded in every BarCache filename (see
 # BarCache._path: f"{symbol}_{session:%Y%m%d}_{bar_size}.json").
@@ -297,8 +300,9 @@ class ReplayDriver:
         contracts = await self.qualify(symbols)
         out: dict[str, DailyLevels] = {}
 
-        # Enough calendar days to cover adr_sessions trading days plus holidays.
-        duration_days = max(15, int(adr_sessions * 1.6) + 5)
+        # Enough calendar days to cover adr_sessions trading days plus holidays,
+        # and the closes a 50-day moving average needs.
+        duration_days = max(15, int(max(adr_sessions, MA_CLOSES) * 1.6) + 5)
 
         async def one(sym: str, contract) -> None:
             cached = self.cache.load("levels", sym, self.session, "1day")
@@ -312,6 +316,7 @@ class ReplayDriver:
                     cached["prev_close"],
                     cached["adr_sessions"],
                     cached["adv"],
+                    tuple(cached["closes"]),
                 )
                 return
             bars = await self._historical(
@@ -348,6 +353,7 @@ class ReplayDriver:
                     adr_sessions,
                 )
             adv, _ = compute_adv(bars, adr_sessions)
+            closes = tuple(float(b.close) for b in bars[-MA_CLOSES:] if b.close and b.close > 0)
 
             out[sym] = DailyLevels(
                 sym,
@@ -358,6 +364,7 @@ class ReplayDriver:
                 float(prior.close),
                 used,
                 adv,
+                closes,
             )
             self.cache.save(
                 "levels",
@@ -372,6 +379,7 @@ class ReplayDriver:
                     "prev_close": prior.close,
                     "adr_sessions": used,
                     "adv": adv,
+                    "closes": list(closes),
                 },
             )
 

@@ -50,6 +50,7 @@ from astor.core.order_entry import (
     target_problems,
     tranche_sizes,
 )
+from astor.core.price_alerts import AlertSpec, PriceAlertBook, reference, side
 from astor.core.scanner import Scanner
 from astor.core.setups import pace_label
 from astor.core.store import TriggerStore
@@ -871,10 +872,79 @@ class LiveDriver:
         # trigger notices stay off the screen -- still recorded -- until
         # `resume` or the end of the session
         self.paused: set[tuple[str, str]] = set()
+        # `alert SYM > 150` and the like: the trader's own price alerts, for
+        # this session only
+        self.price_alerts = PriceAlertBook()
         # Dollars a stop-out may cost: sizes ORB entries (cli sets it from
         # --max-loss, the same budget the setups' alerts are sized to)
         self.max_loss = 100.0
         ib.positionEvent += self._on_position
+
+    # -- price alerts ------------------------------------------------------
+
+    def add_price_alert(self, scanner: Scanner, spec: AlertSpec) -> str:
+        """Set `spec` on a watched symbol. It starts from the side of the
+        last close -- before the open, the prior session's close -- so a
+        condition already true waits for a close back across."""
+        sym = spec.symbol
+        if sym not in self._subs and sym not in self._pending:
+            return f"{sym} isn't on the watchlist -- 'add {sym}' first."
+        levels = scanner.levels.get(sym)
+        ind = scanner.indicators.get(sym)
+        now = ind.last_close if ind is not None else None
+        if now is None and spec.kind in ("price", "ma") and levels is not None:
+            now = levels.prev_close or None
+        ref = reference(spec, now, levels, ind) if now is not None else None
+        start = side(spec, now, ref) if now is not None else None
+        if spec.kind == "ma" and (levels is None or len(levels.closes) < (spec.ma or 0) - 1):
+            have = len(levels.closes) if levels is not None else 0
+            return f"{sym} has {have} daily closes -- not enough for ma{spec.ma}."
+        if self.price_alerts.add(spec, start) is None:
+            return f"{sym} {spec.label()} is already set."
+        where = ""
+        if now is not None and ref is not None:
+            where = f" -- now {now:.2f} vs {ref:.2f}"
+            if start:
+                where += ", already there: fires after a close back across"
+        return f"alert set: {_bold(sym)} {spec.label()}{where}"
+
+    def remove_price_alerts(self, symbol: str, spec: AlertSpec | None = None) -> str:
+        gone = self.price_alerts.remove(symbol, spec)
+        if not gone:
+            return f"No {symbol} alert{' ' + spec.label() if spec else ''} set."
+        return f"removed: {', '.join(f'{symbol} {a.spec.label()}' for a in gone)}"
+
+    def price_alert_lines(self) -> list[str]:
+        if not self.price_alerts.alerts:
+            return ["No price alerts set."]
+        lines = []
+        for a in sorted(self.price_alerts.alerts, key=lambda a: a.spec.symbol):
+            sym = a.spec.symbol
+            watched = "" if sym in self._subs or sym in self._pending else "  (not watched)"
+            fired = f"  fired {a.fired}x" if a.fired else ""
+            lines.append(f"  {_symbol(sym)} {a.spec.label()}{fired}{watched}")
+        return lines
+
+    def _on_price_alerts(
+        self, scanner: Scanner, bar: BarEvent, run_id: str, store: TriggerStore
+    ) -> None:
+        if bar.volume <= 0:  # IBKR's padding: nothing traded, as the scanner drops it
+            return
+        sym = bar.symbol
+        for alert, ref in self.price_alerts.on_close(
+            sym, bar.close, scanner.levels.get(sym), scanner.indicators.get(sym)
+        ):
+            store.record_alert(
+                run_id, "price_alert", sym, "", bar.start, bar.close, datetime.now(ET),
+                {"condition": alert.spec.label(), "level": round(ref, 4), "fired": alert.fired},
+                bar_end=bar.end,
+            )
+            store.commit()
+            _print_alert(
+                f"[{bar.start:%H:%M:%S} ET] {_accent('PRICE ALERT', _ANSI_PURPLE)} {_bold(sym)} "
+                f"{alert.spec.label()}: close {_bold(f'{bar.close:.2f}')}"
+                + ("" if alert.spec.kind == "price" else f" ({ref:.2f})"),
+            )  # the trader's own alert: rings even when setup alerts are muted
 
     def is_paused(self, setup: str, symbol: str) -> bool:
         return (setup, symbol) in self.paused
@@ -2364,6 +2434,8 @@ class LiveDriver:
                     ))
                     self._alert_tasks.add(task)
                     task.add_done_callback(self._alert_tasks.discard)
+
+                self._on_price_alerts(scanner, bar_event, run_id, store)
 
                 avwap, yard = _avwap_inputs(scanner.indicators.get(symbol))
                 for track_alert in self.tracker.on_close(

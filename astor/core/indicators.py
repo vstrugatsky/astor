@@ -109,6 +109,10 @@ class SessionIndicators:
         self._prev_close = bar.close
 
     @property
+    def last_close(self) -> float | None:
+        return self._prev_close
+
+    @property
     def avwap(self) -> float | None:
         return self.cum_vol_price / self.cum_volume if self.cum_volume > 0 else None
 

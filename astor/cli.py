@@ -57,6 +57,7 @@ from astor.core.order_entry import (
     parse_stop,
     parse_target,
 )
+from astor.core.price_alerts import parse_alert
 from astor.core.scanner import Scanner
 from astor.core.setups import ALL_SETUPS, SETUPS_BY_NAME, pace_label, rev_rvol_threshold
 from astor.core.store import TriggerStore
@@ -1179,6 +1180,8 @@ _CONSOLE_COMMANDS = (
     "(e.g. 'trail XYZ 1.5R 35% gb 35% avwap 30% be close exit'; track takes the same), "
     "'untrail SYM [ACCOUNT]', 'untrack SYM [ACCOUNT]', "
     "'positions', 'trades', 'mute', 'unmute', 'pause SETUP SYM1,SYM2', 'resume [SETUP] SYM1,SYM2', "
+    "'alert SYM > P|avwap|ma50', 'alert SYM < ...', 'alert SYM g2r|r2g' (on a 1-min close crossing; "
+    "re-arms; this session only), 'alerts', 'unalert SYM [> P ...]', "
     "'list', 'quit'.\n"
     "Orders ([ACCOUNT] = ira/reg/ID): "
     "'buy|sell SYM [ACCOUNT] [QTY] stop P [when P] [lim P] [urgent] [mkt] [loss $] [tgt 2r|P|none]' "
@@ -1384,6 +1387,29 @@ async def _live_console(
                 # the rule had already fired its exit: untrailing can't recall it
                 if any(t.state == "done" for t in removed):
                     print(f"  {sym}: trail had already sent its exit -- check the position")
+        elif cmd == "alert":
+            try:
+                spec = parse_alert(rest)
+            except CommandError as e:
+                print(f"  {e}")
+                continue
+            print(f"  {driver.add_price_alert(scanner, spec)}")
+        elif cmd == "alerts":
+            for line in driver.price_alert_lines():
+                print(line)
+        elif cmd == "unalert":
+            words = rest.split(maxsplit=1)
+            if not words:
+                print("  Usage: unalert SYM [> 150 | < avwap | g2r ...]  (no condition: all of SYM's)")
+                continue
+            spec = None
+            if len(words) > 1:
+                try:
+                    spec = parse_alert(rest)
+                except CommandError as e:
+                    print(f"  {e}")
+                    continue
+            print(f"  {driver.remove_price_alerts(words[0].upper().replace('.', ' '), spec)}")
         elif cmd in ("mute", "unmute"):
             driver.muted = cmd == "mute"
             print(

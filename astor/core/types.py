@@ -50,6 +50,9 @@ class DailyLevels:
     prev_close: float = 0.0
     adr_sessions: int = 0
     adv: float = 0.0  # average dollar volume (close * volume), same N-session window
+    # The last daily closes, oldest first, up to astor.core.price_alerts'
+    # MA_MAX -- for moving-average alerts
+    closes: tuple[float, ...] = ()
 
     @property
     def adr(self) -> float:
