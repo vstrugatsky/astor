@@ -21,6 +21,7 @@ data/
 
 # Personal watchlist, rebuilt every session
 tickers.txt
+alerts.txt
 
 # Personal broad watchlist for warm-cache
 universe.txt

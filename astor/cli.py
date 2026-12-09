@@ -15,7 +15,8 @@
         'stop SPCX 1/2 168.05 1/2 170.01', 'cancel SPCX', 'exit SPCX [lmt 168.20]'
         (--dry-run-trail covers these too)
     uv run python -m astor.cli live --tickers-file watchlist.txt --alerts-file alerts.txt
-        (price alerts set ahead of time: 'NVDA > 150' a line, as typed after 'alert')
+        (price alerts set ahead of time: 'NVDA > 150' a line, as typed after 'alert';
+        alerts.txt is read without the flag too, when there is one)
 
     uv run python -m astor.cli warm-cache --tickers-file broad_watchlist.txt
         (run overnight via cron so a mid-session Live 'add' hits disk, not IBKR)
@@ -91,6 +92,10 @@ class _ETFormatter(logging.Formatter):
     def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
         dt = datetime.fromtimestamp(record.created, tz=ET)
         return dt.strftime(datefmt or "%H:%M:%S")
+
+
+# live's price alerts set ahead of time, read when --alerts-file isn't given
+DEFAULT_ALERTS_FILE = "alerts.txt"
 
 
 def split_symbols(raw: str) -> list[str]:
@@ -1149,14 +1154,20 @@ async def cmd_live(args: argparse.Namespace) -> int:
         held = sorted({p.contract.symbol for p in ib.positions() if p.position})
         symbols, extra = _with_open_positions(symbols, held)
         # An alert needs its symbol watched, so the file's symbols join too.
+        # Without --alerts-file, alerts.txt if there is one: a file named but
+        # missing is an error, the default missing is just no alerts.
         alert_specs: list = []
-        if args.alerts_file:
+        alerts_file = args.alerts_file or (
+            DEFAULT_ALERTS_FILE if Path(DEFAULT_ALERTS_FILE).exists() else ""
+        )
+        if alerts_file:
+            logger.info("Price alerts from %s", alerts_file)
             try:
-                alert_specs, errors = parse_alert_file(Path(args.alerts_file).read_text(encoding="utf-8"))
+                alert_specs, errors = parse_alert_file(Path(alerts_file).read_text(encoding="utf-8"))
             except OSError as e:
                 errors = [str(e)]
             for e in errors:
-                logger.error("%s: %s -- skipped", args.alerts_file, e)
+                logger.error("%s: %s -- skipped", alerts_file, e)
             symbols, extra_alerted = _with_open_positions(symbols, list(dict.fromkeys(s.symbol for s in alert_specs)))
             if extra_alerted:
                 logger.info("Alerted symbols not on the watchlist, adding: %s", ", ".join(extra_alerted))
@@ -1772,7 +1783,8 @@ def build_parser() -> argparse.ArgumentParser:
     lv.add_argument(
         "--alerts-file", default="",
         help="Price alerts set ahead of time, one a line as typed after 'alert' "
-        "('NVDA > 150', 'QCOM < avwap', 'NVDA g2r'); their symbols join the watchlist",
+        "('NVDA > 150', 'QCOM < avwap', 'NVDA g2r'); their symbols join the watchlist. "
+        f"Default: {DEFAULT_ALERTS_FILE}, when there is one",
     )
     lv.add_argument(
         "--bar-size",
