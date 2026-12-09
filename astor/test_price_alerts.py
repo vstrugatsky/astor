@@ -44,6 +44,7 @@ def test_parse() -> None:
     check("no spaces", parse_alert("QCOM <200"), AlertSpec("QCOM", "price", "<", price=200.0))
     check("avwap", parse_alert("NVDA > AVWAP"), AlertSpec("NVDA", "avwap", ">"))
     check("ma50", parse_alert("NVDA > ma50"), AlertSpec("NVDA", "ma", ">", ma=50))
+    check("50ma too", parse_alert("NVDA > 50ma"), AlertSpec("NVDA", "ma", ">", ma=50))
     check("g2r", parse_alert("NVDA g2r"), AlertSpec("NVDA", "g2r", "<"))
     check("r2g", parse_alert("NVDA R2G"), AlertSpec("NVDA", "r2g", ">"))
     check("label", parse_alert("NVDA < 150.5").label(), "< 150.50")
@@ -136,6 +137,47 @@ def test_live_sets_from_the_last_close() -> None:
     check("pre-market: from the prior close", (out.endswith("now 148.00 vs 150.00"), d.price_alerts.alerts[1].last), (True, False))
     check("not watched", d.add_price_alert(scanner, parse_alert("ABC > 1")), "ABC isn't on the watchlist -- 'add ABC' first.")
     check("ma without closes", d.add_price_alert(scanner, parse_alert("XYZ > ma50")), "XYZ has 0 daily closes -- not enough for ma50.")
+
+
+def test_alerts_file() -> None:
+    from astor.core.price_alerts import parse_alert_file
+
+    specs, errors = parse_alert_file(
+        "# nightly prep\nNVDA > 150\n\nqcom < 200   # under the base\nNVDA g2r\nNVDA > 50ma\nAMD >\n"
+    )
+    check("one a line, comments and blanks skipped", specs, [
+        AlertSpec("NVDA", "price", ">", price=150.0), AlertSpec("QCOM", "price", "<", price=200.0),
+        AlertSpec("NVDA", "g2r", "<"), AlertSpec("NVDA", "ma", ">", ma=50),
+    ])
+    check("a bad line named, not fatal", len(errors) == 1 and errors[0].startswith("line 7 'AMD >'"), True)
+
+
+def test_mute_silences_price_alerts() -> None:
+    from datetime import datetime
+    from types import SimpleNamespace as NS
+    from zoneinfo import ZoneInfo
+
+    import astor.drivers.live as live
+    from astor.drivers.live import LiveDriver
+
+    d = LiveDriver.__new__(LiveDriver)
+    d.price_alerts, d._subs, d._pending = PriceAlertBook(), {"XYZ": None}, set()
+    d.price_alerts.add(parse_alert("XYZ > 150"), False)
+    scanner = NS(levels={"XYZ": _levels()}, indicators={})
+    store = NS(record_alert=lambda *a, **k: None, commit=lambda: None)
+    ET = ZoneInfo("America/New_York")
+    bells = []
+    shown = live._print_alert
+    live._print_alert = lambda text, bell=True: bells.append(bell)
+    try:
+        for muted, close in ((True, 151.0), (True, 149.0), (False, 152.0)):
+            d.muted = muted
+            bar = NS(symbol="XYZ", volume=100, close=close, start=datetime(2026, 12, 8, 10, 0, tzinfo=ET),
+                     end=datetime(2026, 12, 8, 10, 1, tzinfo=ET))
+            d._on_price_alerts(scanner, bar, "run", store)
+    finally:
+        live._print_alert = shown
+    check("shown both times, the bell only unmuted", bells, [False, True])
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

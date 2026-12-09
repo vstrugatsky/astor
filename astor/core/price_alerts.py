@@ -3,13 +3,14 @@ with no IBKR in it, so every rule here is testable on hand-built input.
 
     alert SYM > PRICE | < PRICE     a 1-min close past a price
     alert SYM > avwap | < avwap     ... past today's AVWAP
-    alert SYM > ma50 | < ma50       ... past the N-day moving average
+    alert SYM > ma50 | < ma50       ... past the N-day moving average (50ma too)
     alert SYM g2r | r2g             green to red / red to green on the day
 
 Each fires on the close that crosses: a close on the condition's side after
 one on the other side. A condition already true when the alert is set waits
 for a close back across first. Alerts re-arm -- every crossing fires -- and
-last for the session only.
+last for the session only -- or, set ahead of time, in a file `live` reads
+at the start (`--alerts-file`): one per line, as typed after `alert`.
 
 The moving average is the one a chart draws on a daily bar still forming:
 the last N-1 daily closes and the price now. 'Green' and 'red' are against
@@ -68,9 +69,9 @@ def parse_alert(rest: str) -> AlertSpec:
     op, what = tokens[1], tokens[2].lower()
     if what == "avwap":
         return AlertSpec(symbol, "avwap", op)
-    if what.startswith("ma"):
+    if what.startswith("ma") or what.endswith("ma"):
         try:
-            n = int(what[2:])
+            n = int(what[2:] if what.startswith("ma") else what[:-2])
         except ValueError:
             raise CommandError(f"'{tokens[2]}' isn't a moving average (ma20, ma50)") from None
         if not 2 <= n <= MA_MAX:
@@ -159,3 +160,20 @@ class PriceAlertBook:
                 fired.append((a, ref))
             a.last = now
         return fired
+
+
+def parse_alert_file(text: str) -> tuple[list[AlertSpec], list[str]]:
+    """An alerts file: 'NVDA > 150' a line, as typed after `alert`; '#'
+    starts a comment. The alerts it sets, and a line for each it couldn't
+    read -- those are skipped, not fatal: the file was written the night
+    before, and the session should start anyway."""
+    specs, errors = [], []
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            specs.append(parse_alert(line))
+        except CommandError as e:
+            errors.append(f"line {n} '{line}': {e}")
+    return specs, errors

@@ -14,6 +14,8 @@
         'enter SPCX short 20 stp 170.10 stop 172.01', 'stop SPCX 170.10',
         'stop SPCX 1/2 168.05 1/2 170.01', 'cancel SPCX', 'exit SPCX [lmt 168.20]'
         (--dry-run-trail covers these too)
+    uv run python -m astor.cli live --tickers-file watchlist.txt --alerts-file alerts.txt
+        (price alerts set ahead of time: 'NVDA > 150' a line, as typed after 'alert')
 
     uv run python -m astor.cli warm-cache --tickers-file broad_watchlist.txt
         (run overnight via cron so a mid-session Live 'add' hits disk, not IBKR)
@@ -57,7 +59,7 @@ from astor.core.order_entry import (
     parse_stop,
     parse_target,
 )
-from astor.core.price_alerts import parse_alert
+from astor.core.price_alerts import parse_alert, parse_alert_file
 from astor.core.scanner import Scanner
 from astor.core.setups import ALL_SETUPS, SETUPS_BY_NAME, pace_label, rev_rvol_threshold
 from astor.core.store import TriggerStore
@@ -1146,6 +1148,18 @@ async def cmd_live(args: argparse.Namespace) -> int:
         # and is not this.
         held = sorted({p.contract.symbol for p in ib.positions() if p.position})
         symbols, extra = _with_open_positions(symbols, held)
+        # An alert needs its symbol watched, so the file's symbols join too.
+        alert_specs: list = []
+        if args.alerts_file:
+            try:
+                alert_specs, errors = parse_alert_file(Path(args.alerts_file).read_text(encoding="utf-8"))
+            except OSError as e:
+                errors = [str(e)]
+            for e in errors:
+                logger.error("%s: %s -- skipped", args.alerts_file, e)
+            symbols, extra_alerted = _with_open_positions(symbols, list(dict.fromkeys(s.symbol for s in alert_specs)))
+            if extra_alerted:
+                logger.info("Alerted symbols not on the watchlist, adding: %s", ", ".join(extra_alerted))
         if extra:
             logger.info("Open positions not on the watchlist, adding: %s", ", ".join(extra))
 
@@ -1153,6 +1167,8 @@ async def cmd_live(args: argparse.Namespace) -> int:
             results = await driver.add_symbols(scanner, symbols, run_id, store)
             for sym, status in results.items():
                 logger.info("%s: %s", sym, status)
+        for spec in alert_specs:
+            print(f"  {driver.add_price_alert(scanner, spec)}")
 
 
         open_task = asyncio.create_task(
@@ -1413,8 +1429,8 @@ async def _live_console(
         elif cmd in ("mute", "unmute"):
             driver.muted = cmd == "mute"
             print(
-                "  Setup alerts muted: still shown, no bell. track/trail/orders still ring."
-                if driver.muted else "  Setup alerts unmuted."
+                "  Setup and price alerts muted: still shown, no bell. track/trail/orders still ring."
+                if driver.muted else "  Setup and price alerts unmuted."
             )
         elif cmd in ("pause", "resume"):
             words = rest.split(maxsplit=1)
@@ -1438,7 +1454,7 @@ async def _live_console(
         elif cmd in ("list", "status", "tickers"):
             tracked = driver.status()
             total = len(tracked["live"]) + len(tracked["pending"])
-            print(f"Tracking {total}/{cap or '∞'}" + ("  (setup alerts muted)" if driver.muted else ""))
+            print(f"Tracking {total}/{cap or '∞'}" + ("  (setup and price alerts muted)" if driver.muted else ""))
             if tracked["live"]:
                 print(f"  live    ({len(tracked['live'])}): {', '.join(tracked['live'])}")
             if driver.paused:
@@ -1753,6 +1769,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--tickers", default="", help="Comma or space separated, initial watchlist"
     )
     lv.add_argument("--tickers-file", default="")
+    lv.add_argument(
+        "--alerts-file", default="",
+        help="Price alerts set ahead of time, one a line as typed after 'alert' "
+        "('NVDA > 150', 'QCOM < avwap', 'NVDA g2r'); their symbols join the watchlist",
+    )
     lv.add_argument(
         "--bar-size",
         default="1 min",
