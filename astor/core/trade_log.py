@@ -107,6 +107,10 @@ class Trade:
     limit: float | None = None  # the entry's limit (a stop-limit's cap), when astor sent it
     rvol: float | None = None  # at entry: volume through the last bar before it, against its curve
     adr1_pct: float | None = None  # at entry: today's range so far, % of the entry price
+    # What protects what's still held, as IBKR has it now: the working
+    # stops' and profit takers' prices. Empty once closed, or none working.
+    stops_now: list[float] = field(default_factory=list)
+    targets_now: list[float] = field(default_factory=list)
 
     @property
     def exits(self) -> list[Exit]:

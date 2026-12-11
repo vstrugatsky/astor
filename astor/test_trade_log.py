@@ -151,6 +151,41 @@ def test_each_entry_its_own_lot_exits_oldest_first() -> None:
     check("lots add up to the trade", round(by_lot, 6), round(t.pnl, 6))
 
 
+def test_current_stop_and_target_for_what_is_held() -> None:
+    """For the regular account, out of sight in IBKR Desktop: the stop and
+    profit taker working now, beside the stop the entry was sent with."""
+    import re
+    from types import SimpleNamespace as NS
+
+    from astor.drivers.trades_report import attach_working, format_trades
+
+    def order(sym, acct, action, kind, price, tif="GTC", oid=0, parent=0):
+        return NS(contract=NS(symbol=sym), orderStatus=NS(status="Submitted"),
+                  order=NS(account=acct, action=action, orderType=kind, tif=tif, orderId=oid,
+                           parentId=parent, auxPrice=price if kind == "STP" else 0.0,
+                           lmtPrice=price if kind == "LMT" else 0.0))
+
+    trades = round_trips([
+        Fill(at(1), "QNT", REG, 9, 50.80), Fill(at(20), "QNT", REG, -3, 52.00),
+        Fill(at(5), "ARQQ", REG, 10, 22.00), Fill(at(9), "ARQQ", REG, -10, 22.50),
+    ])
+    attach_stops(trades, [{"time": at(0), "symbol": "QNT", "account": REG, "stop": 49.93, "source": "enter"}])
+    attach_working(trades, [
+        order("QNT", REG, "SELL", "STP", 50.80), order("QNT", REG, "SELL", "LMT", 53.19),
+        order("QNT", "U1234566", "SELL", "STP", 40.0),            # the other account
+        order("ARQQ", REG, "SELL", "LMT", 23.0, tif="DAY"),       # not a target
+        order("QNT", REG, "BUY", "LMT", 49.0, oid=7),             # a pending entry...
+        order("QNT", REG, "SELL", "STP", 48.0, parent=7),         # ...and its stop
+    ])
+    qnt, arqq = (t for t in sorted(trades, key=lambda t: t.symbol, reverse=True))
+    check("QNT now", (qnt.stops_now, qnt.targets_now), ([50.80], [53.19]))
+    check("ARQQ closed: nothing", (arqq.stops_now, arqq.targets_now), ([], []))
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in format_trades([qnt])]
+    check("header", "INIT STP LIMIT CUR STP TARGET P&L R" in lines[0], True)
+    check("the exit line: no current orders", lines[1].endswith("52 49.93 -- +3.60 +1.38"), True)
+    check("the open line: both", lines[2], "open 6 -- 49.93 -- 50.80 53.19 -- --")
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 

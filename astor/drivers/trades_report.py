@@ -1,6 +1,8 @@
 """The `trades` report: today's round trips from IBKR's fills, with the
 original stop from astor's own records -- for the short side, which
-IBKR Desktop no longer shows this trader. Read-only."""
+IBKR Desktop no longer shows this trader -- and, for what's still held,
+the stop and profit taker working at IBKR now: the regular account is
+otherwise out of sight. Read-only."""
 
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ from astor.core.trade_log import (
     lot_rvol,
     round_trips,
 )
+from astor.drivers.orders import profit_takers, protective_stops, working_orders
 from astor.drivers.replay import ReplayDriver
 
 logger = logging.getLogger(__name__)
@@ -71,8 +74,21 @@ async def todays_trades(
     start = {k: now.get(k, 0.0) - n for k, n in net.items()}
     trades = round_trips(fills, start)
     attach_stops(trades, store.stop_records(session))
+    attach_working(trades, await ib.reqAllOpenOrdersAsync())
     await _attach_rvol(ib, session, trades, cache_dir)
     return trades
+
+
+def attach_working(trades: list[Trade], open_orders: list) -> None:
+    """Each open trade's working stops and profit takers, from IBKR's open
+    orders -- the same ones `exit` and `target` act on."""
+    for t in trades:
+        if not t.is_open:
+            continue
+        working = working_orders(open_orders, t.symbol, t.account)
+        side = "SELL" if t.direction == "long" else "BUY"
+        t.stops_now = sorted(o.order.auxPrice for o in protective_stops(working, side))
+        t.targets_now = sorted(o.order.lmtPrice for o in profit_takers(working, side))
 
 
 async def _attach_rvol(ib: IB, session: date, trades: list[Trade], cache_dir: Path) -> None:
@@ -98,6 +114,11 @@ async def _attach_rvol(ib: IB, session: date, trades: list[Trade], cache_dir: Pa
             lot.adr1_pct = lot_range_pct(lot, bars.get(t.symbol, []))
 
 
+def _prices(ps: list[float]) -> str:
+    """One working order's price, or a split stop's, '/' between."""
+    return "/".join(f"{p:.2f}" for p in ps) or "none"
+
+
 def _num(x: float | None) -> str:
     return f"{x:.4f}".rstrip("0").rstrip(".") if x is not None else "--"
 
@@ -109,9 +130,13 @@ def format_trades(trades: list[Trade], color: Callable[[str, float], str] = lamb
     `color` paints a P&L cell by its sign."""
     if not trades:
         return ["  No trades today."]
+    # A split stop's prices widen its column for every row.
+    ws = max([8] + [len(_prices(t.stops_now)) for t in trades])
+    wt = max([8] + [len(_prices(t.targets_now)) for t in trades])
     head = (
         f"  {'SYM':<6} {'ACCT':<4} {'SIDE':<5} {'SHARES':>6}  {'IN':>8} {'ENTRY':>9} {'RVOL':>5} {'ADR1':>5}"
-        f"  {'OUT':>8} {'SH OUT':>6} {'EXIT':>9}  {'STOP':>8} {'LIMIT':>8}  {'P&L':>9} {'R':>6}"
+        f"  {'OUT':>8} {'SH OUT':>6} {'EXIT':>9}  {'INIT STP':>8} {'LIMIT':>8}  {'CUR STP':>{ws}} {'TARGET':>{wt}}"
+        f"  {'P&L':>9} {'R':>6}"
     )
     lines = [head]
     blank_in = " " * len(f"  {'':<6} {'':<4} {'':<5} {'':>6}  {'':>8} {'':>9} {'':>5} {'':>5}")
@@ -131,6 +156,9 @@ def format_trades(trades: list[Trade], color: Callable[[str, float], str] = lamb
             )
             entry_cols = f"{name} {lot.shares:>6g}  {tin:>8} {_num(lot.price):>9} {rvol:>5} {adr1:>5}"
             risk_cols = f"  {stop:>8} {limit:>8}"
+            # Now: on the line for shares still held, blank beside an exit
+            now_cols = f"  {_prices(t.stops_now):>{ws}} {_prices(t.targets_now):>{wt}}"
+            no_now = f"  {'':>{ws}} {'':>{wt}}"
             rows = []
             for e in lot.exits:
                 pnl, r = lot.pnl(e, t.direction), lot.r(e, t.direction)
@@ -140,15 +168,17 @@ def format_trades(trades: list[Trade], color: Callable[[str, float], str] = lamb
                     r_s = color(f"{r:>+6.2f}", pnl) if r is not None else f"{'--':>6}"
                 else:
                     pnl_s, r_s = f"{'--':>9}", f"{'--':>6}"
-                rows.append(f"  {e.time:%H:%M:%S} {e.shares:>6g} {_num(e.price):>9}{risk_cols}  {pnl_s} {r_s}")
+                rows.append(f"  {e.time:%H:%M:%S} {e.shares:>6g} {_num(e.price):>9}{risk_cols}{no_now}  {pnl_s} {r_s}")
             if lot.remaining > 1e-9:
-                rows.append(f"  {'open':>8} {lot.remaining:>6g} {'--':>9}{risk_cols}  {'--':>9} {'--':>6}")
+                rows.append(f"  {'open':>8} {lot.remaining:>6g} {'--':>9}{risk_cols}{now_cols}  {'--':>9} {'--':>6}")
             for i, row in enumerate(rows):
                 lines.append((entry_cols if i == 0 else blank_in) + row)
-    lines.append(f"{'net':>{len(blank_in) + 47}}  {color(f'{total:>+9,.2f}', total)}")
+    lines.append(f"{'net':>{len(blank_in) + 47 + ws + wt + 3}}  {color(f'{total:>+9,.2f}', total)}")
     lines.append(
         "  Each entry on its own line ('add' for a later one), its exits under it, matched oldest entry "
-        "first; P&L net of commissions. STOP and LIMIT are what each entry was sent with; RVOL and ADR1 "
+        "first; P&L net of commissions. INIT STP and LIMIT are what each entry was sent with; CUR STP and "
+        "TARGET what's working at IBKR now, on the line for shares still held ('/' between a split "
+        "stop's prices); RVOL and ADR1 "
         "(today's range, % of price) at each entry."
     )
     return lines
