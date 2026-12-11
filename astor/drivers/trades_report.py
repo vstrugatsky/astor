@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -27,6 +27,8 @@ from astor.core.trade_log import (
     lot_range_pct,
     lot_rvol,
     round_trips,
+    trading_day,
+    trading_day_window,
 )
 from astor.drivers.orders import profit_takers, protective_stops, working_orders
 from astor.drivers.replay import ReplayDriver
@@ -68,7 +70,7 @@ async def todays_trades(
             f.execution.price, commission.get(f.execution.execId, 0.0), f.execution.permId,
         )
         for f in answered
-        if f.contract.secType == "STK" and f.execution.time.astimezone(ET).date() == session
+        if f.contract.secType == "STK" and trading_day(f.execution.time.astimezone(ET)) == session
     ]
     # Where each position stood before today's first fill: now, less today.
     positions = await ib.reqPositionsAsync()
@@ -78,9 +80,10 @@ async def todays_trades(
         net[f.symbol, f.account] = net.get((f.symbol, f.account), 0.0) + f.shares
     start = {k: now.get(k, 0.0) - n for k, n in net.items()}
     trades = round_trips(fills, start)
-    attach_stops(trades, store.stop_records(session))
+    start, end = trading_day_window(session, ET)
+    attach_stops(trades, store.stop_records(start, end))
     attach_carried(
-        trades, store.earlier_entries(session - CARRIED_LOOKBACK, session),
+        trades, store.earlier_entries(session - CARRIED_LOOKBACK, start),
         {(p.contract.symbol, p.account): p.avgCost for p in positions if p.position},
     )
     attach_working(trades, await ib.reqAllOpenOrdersAsync())
@@ -107,7 +110,9 @@ async def _attach_rvol(ib: IB, session: date, trades: list[Trade], cache_dir: Pa
     a little from what live saw at the time; it is the same for every
     trade, though, which is the point of a report."""
     symbols = sorted({t.symbol for t in trades if t.opened_at is not None})
-    if not symbols:
+    # Evening fills already count toward the next trading day, which has
+    # no bars yet.
+    if not symbols or session > datetime.now(ET).date():
         return
     ref = ReplayDriver(ib, session, "1 min", cache_dir)
     try:

@@ -498,21 +498,24 @@ class TriggerStore:
             for b, d, price, x, run_id in rows
         ]
 
-    def stop_records(self, session: date) -> list[dict]:
-        """Every original stop astor wrote down on `session`, oldest first:
+    def stop_records(self, start: datetime, end: datetime) -> list[dict]:
+        """Every original stop astor wrote down from `start` up to `end` --
+        a trading day, which begins the evening before -- oldest first:
         the stop an entry was sent with (order_enter), and the one each
         track/trail action measured R from -- the original, never a moved
         stop. Rows: time, symbol, account, stop, source."""
         rows = self.conn.execute(
-            "SELECT detection_ts, symbol, kind, extras_json FROM alerts"
-            " WHERE substr(bar_start, 1, 10) = ?"
+            "SELECT detection_ts, symbol, kind, extras_json, bar_start FROM alerts"
+            " WHERE substr(bar_start, 1, 10) BETWEEN ? AND ?"
             " AND (kind = 'order_enter' OR kind IN ('breakeven', 'sell', 'eod')"
             "      OR kind LIKE 'trail_%')"
             " ORDER BY detection_ts",
-            (session.isoformat(),),
+            (start.date().isoformat(), end.date().isoformat()),
         ).fetchall()
         out = []
-        for ts, symbol, kind, x in rows:
+        for ts, symbol, kind, x, bar_start in rows:
+            if not start <= datetime.fromisoformat(bar_start) < end:
+                continue
             extras = json.loads(x)
             if extras.get("stop") is None or not extras.get("account"):
                 continue
@@ -531,7 +534,7 @@ class TriggerStore:
             })
         return out
 
-    def earlier_entries(self, since: date, before: date) -> list[dict]:
+    def earlier_entries(self, since: date, before: datetime) -> list[dict]:
         """astor's own entries from `since` up to `before`, oldest first:
         each fill it saw (order_fill) and each entry it sent (order_enter),
         for a position carried into `before` -- one entered overnight, or
@@ -543,13 +546,13 @@ class TriggerStore:
             " WHERE kind IN ('order_fill', 'order_enter')"
             " AND substr(detection_ts, 1, 10) >= ? AND substr(detection_ts, 1, 10) <= ?"
             " ORDER BY detection_ts",
-            (since.isoformat(), before.isoformat()),
+            (since.isoformat(), before.date().isoformat()),
         ).fetchall()
         out = []
         for ts, kind, symbol, direction, price, x in rows:
             extras = json.loads(x)
             when = datetime.fromisoformat(ts)
-            if when.date() >= before or not extras.get("account"):
+            if when >= before or not extras.get("account"):
                 continue
             if not extras.get("ok") or extras.get("dry_run"):
                 continue

@@ -11,7 +11,7 @@ trades go out; reading them from IBKR is astor.drivers.trades_report.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 
 @dataclass(frozen=True)
@@ -236,6 +236,30 @@ def _take_from_lots(t: Trade, f: Fill, shares: float, commission_per_share: floa
         lot._exits.append(Exit(f.time, piece, f.price, commission_per_share * piece, f.order_id))
         lot.remaining -= piece
         shares -= piece
+
+
+# IBKR's trading day since 23x5 (2026-12-06): from 20:00 ET the evening
+# before to 20:00 ET, Sunday evening opening Monday's. After-hours fills
+# are the day's; a 21:30 fill is the next trading day's.
+DAY_ROLLS_AT = time(20, 0)
+
+
+def trading_day(at: datetime) -> date:
+    """The trading day `at` (ET) falls in. No market holidays, as
+    next_trading_session."""
+    d = at.date() + timedelta(days=1) if at.time() >= DAY_ROLLS_AT else at.date()
+    while d.weekday() >= 5:
+        d += timedelta(days=1)
+    return d
+
+
+def trading_day_window(day: date, tz) -> tuple[datetime, datetime]:
+    """Where `day` starts and ends: the weekday before's 20:00 (Friday's
+    for a Monday) up to its own."""
+    prev = day - timedelta(days=1)
+    while prev.weekday() >= 5:
+        prev -= timedelta(days=1)
+    return (datetime.combine(prev, DAY_ROLLS_AT, tz), datetime.combine(day, DAY_ROLLS_AT, tz))
 
 
 # How long before its first fill an entry may have been sent and still be

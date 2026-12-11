@@ -209,7 +209,7 @@ def test_a_carried_entry_from_astors_own_records() -> None:
         store.record_alert("r", kind, "GDX", "long", when, price, when,
                            {"account": REG, "ok": True, "dry_run": False} | x)
     store.commit()
-    records = store.earlier_entries(date(2026, 12, 1), date(2026, 12, 11))
+    records = store.earlier_entries(date(2026, 12, 1), datetime(2026, 12, 10, 20, 0, tzinfo=ET) + timedelta(hours=1, minutes=30))
     check("the night's entry and fill only", [(r["kind"], r.get("price")) for r in records],
           [("enter", None), ("fill", 78.10)])
 
@@ -235,6 +235,36 @@ def test_a_carried_entry_from_astors_own_records() -> None:
     t = gdx()
     attach_carried([t], records, {("GDX", REG): 78.12})
     check("agrees, commission in it", t.lots[0].price, 78.10)
+
+
+def test_the_trading_day_rolls_at_8pm() -> None:
+    """IBKR's 23x5 day: 20:00 the evening before to 20:00. PL, 2026-12-11:
+    bought 16:54, after a restart made live's session Monday's."""
+    import tempfile
+    from datetime import date
+    from pathlib import Path
+
+    from astor.core.store import TriggerStore
+    from astor.core.trade_log import trading_day, trading_day_window
+
+    fri = date(2026, 12, 11)
+    check("after hours: the same day", trading_day(datetime(2026, 12, 11, 16, 54, tzinfo=ET)), fri)
+    check("19:59 still", trading_day(datetime(2026, 12, 11, 19, 59, tzinfo=ET)), fri)
+    check("Friday night: Monday's", trading_day(datetime(2026, 12, 11, 21, 30, tzinfo=ET)), date(2026, 12, 14))
+    check("Sunday evening: Monday's", trading_day(datetime(2026, 12, 13, 18, 30, tzinfo=ET)), date(2026, 12, 14))
+    check("Thursday night: Friday's", trading_day(datetime(2026, 12, 10, 21, 5, tzinfo=ET)), fri)
+    check("Monday from Friday 20:00", trading_day_window(date(2026, 12, 14), ET),
+          (datetime(2026, 12, 11, 20, 0, tzinfo=ET), datetime(2026, 12, 14, 20, 0, tzinfo=ET)))
+
+    store = TriggerStore(Path(tempfile.mkdtemp()) / "t.db")
+    store.start_run("r", "live", {})
+    for when, stop in [(datetime(2026, 12, 10, 21, 4, tzinfo=ET), 76.5),   # Thursday night: Friday's
+                       (datetime(2026, 12, 11, 16, 54, tzinfo=ET), 11.49),  # after hours
+                       (datetime(2026, 12, 11, 21, 0, tzinfo=ET), 9.0)]:    # Monday's
+        store.record_alert("r", "order_enter", "XYZ", "long", when, 0.0, when,
+                           {"account": REG, "ok": True, "stop": stop})
+    store.commit()
+    check("Friday's stops", [r["stop"] for r in store.stop_records(*trading_day_window(fri, ET))], [76.5, 11.49])
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

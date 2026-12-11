@@ -64,6 +64,7 @@ from astor.core.price_alerts import parse_alert, parse_alert_file
 from astor.core.scanner import Scanner
 from astor.core.setups import ALL_SETUPS, SETUPS_BY_NAME, pace_label, rev_rvol_threshold
 from astor.core.store import TriggerStore
+from astor.core.trade_log import trading_day
 from astor.drivers import console_io
 from astor.drivers.live import _ANSI_GREEN, _ANSI_RED, LiveDriver, _accent, position_pnl
 from astor.drivers.replay import (
@@ -837,7 +838,7 @@ async def cmd_trades(args: argparse.Namespace) -> int:
     logger.info("Connecting to %s:%d...", args.host, args.port)
     await ib.connectAsync(args.host, args.port, clientId=args.client_id, timeout=15, readonly=True)
     try:
-        session = date.fromisoformat(args.date) if args.date else datetime.now(ET).date()
+        session = date.fromisoformat(args.date) if args.date else trading_day(datetime.now(ET))
         trades = await todays_trades(ib, TriggerStore(Path(args.db)), session)
         print(f"Trades {session}")
         for line in format_trades(trades, _pnl_color):
@@ -1460,7 +1461,10 @@ async def _live_console(
             for line in await driver.position_lines():
                 print(line)
         elif cmd == "trades":
-            for line in format_trades(await todays_trades(driver.ib, store, driver.session), _pnl_color):
+            # IBKR's trading day, not the session live targets: started
+            # after the close, that's the next one, and today's after-hours
+            # fills would be missing (PL, 2026-12-11).
+            for line in format_trades(await todays_trades(driver.ib, store, trading_day(datetime.now(ET))), _pnl_color):
                 print(line)
         elif cmd in ("list", "status", "tickers"):
             tracked = driver.status()
