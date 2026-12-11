@@ -273,6 +273,50 @@ def attach_stops(trades: list[Trade], records: list[dict]) -> None:
         t.limit = first.limit if first is not None else None
 
 
+# Price agreement with IBKR's average cost for astor's record of a carried
+# entry to stand: a penny, or 0.2% -- the average cost carries commission.
+AVG_COST_SLACK = 0.002
+
+
+def attach_carried(trades: list[Trade], records: list[dict], avg_cost: dict[tuple[str, str], float]) -> None:
+    """A position held from an earlier day -- entered overnight, say -- has
+    no entry in today's fills; astor's own record of its entry fills that
+    in, where it has one (store's earlier_entries): its time, price, and
+    the stop it was sent with.
+
+    Its fills newest first, as many as cover the shares carried in. Only
+    when they cover all of them -- shares bought by hand or before astor's
+    records are unknown -- and, while the position is still held, only
+    when their price agrees with IBKR's average cost: a match that has
+    been flat since and re-entered by hand would not."""
+    for t in trades:
+        lot = t.lots[0] if t.lots else None
+        if not t.carried or lot is None or lot.time is not None:
+            continue
+        mine = [r for r in records if r["symbol"] == t.symbol and r["account"] == t.account
+                and r["direction"] == t.direction]
+        need, used = t.carried, []
+        for r in reversed([r for r in mine if r["kind"] == "fill"]):
+            if need <= 1e-9:
+                break
+            take = min(need, r["qty"])
+            used.append((r, take))
+            need -= take
+        if not used or need > 1e-9:
+            continue
+        price = sum(r["price"] * q for r, q in used) / t.carried
+        avg = avg_cost.get((t.symbol, t.account))
+        if avg and abs(avg - price) > max(0.01, AVG_COST_SLACK * price):
+            continue
+        first = used[-1][0]["time"]
+        lot.time, lot.price = first, price
+        enters = [r for r in mine if r["kind"] == "enter"
+                  and first - ENTRY_LEAD <= r["time"] <= first + timedelta(minutes=1)]
+        if enters and enters[-1]["stop"] is not None:
+            lot.stop, lot.limit = enters[-1]["stop"], enters[-1]["limit"]
+            t.stop, t.limit = lot.stop, lot.limit
+
+
 def entry_rvol(t: Trade, bars: list, curve) -> float | None:
     """RVOL when `t` was entered: today's volume through the last bar that
     had closed by the entry fill, against the average at that bar -- the

@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -20,6 +20,7 @@ from astor.core.store import TriggerStore
 from astor.core.trade_log import (
     Fill,
     Trade,
+    attach_carried,
     attach_stops,
     entry_range_pct,
     entry_rvol,
@@ -34,6 +35,9 @@ logger = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 # Commission reports trail their fills by a few seconds.
 COMMISSION_WAIT = 8.0
+# How far back astor's own records are searched for a carried position's
+# entry: overnight, a weekend, a few days' swing.
+CARRIED_LOOKBACK = timedelta(days=10)
 
 
 def _alias(account: str) -> str:
@@ -67,13 +71,18 @@ async def todays_trades(
         if f.contract.secType == "STK" and f.execution.time.astimezone(ET).date() == session
     ]
     # Where each position stood before today's first fill: now, less today.
-    now = {(p.contract.symbol, p.account): p.position for p in await ib.reqPositionsAsync()}
+    positions = await ib.reqPositionsAsync()
+    now = {(p.contract.symbol, p.account): p.position for p in positions}
     net: dict[tuple[str, str], float] = {}
     for f in fills:
         net[f.symbol, f.account] = net.get((f.symbol, f.account), 0.0) + f.shares
     start = {k: now.get(k, 0.0) - n for k, n in net.items()}
     trades = round_trips(fills, start)
     attach_stops(trades, store.stop_records(session))
+    attach_carried(
+        trades, store.earlier_entries(session - CARRIED_LOOKBACK, session),
+        {(p.contract.symbol, p.account): p.avgCost for p in positions if p.position},
+    )
     attach_working(trades, await ib.reqAllOpenOrdersAsync())
     await _attach_rvol(ib, session, trades, cache_dir)
     return trades
@@ -119,6 +128,14 @@ def _prices(ps: list[float]) -> str:
     return "/".join(f"{p:.2f}" for p in ps) or "none"
 
 
+def _tin(t: Trade, lot) -> str:
+    """When a lot was entered: the time today, with the date for one
+    carried in from an earlier day, 'earlier' when not known."""
+    if lot.time is None:
+        return "earlier"
+    return f"{lot.time:%m-%d %H:%M}" if t.carried and lot is t.lots[0] else f"{lot.time:%H:%M:%S}"
+
+
 def _num(x: float | None) -> str:
     return f"{x:.4f}".rstrip("0").rstrip(".") if x is not None else "--"
 
@@ -132,18 +149,19 @@ def format_trades(trades: list[Trade], color: Callable[[str, float], str] = lamb
         return ["  No trades today."]
     # A split stop's prices widen its column for every row.
     ws = max([8] + [len(_prices(t.stops_now)) for t in trades])
+    wi = max([8] + [len(_tin(t, lot)) for t in trades for lot in t.lots])
     wt = max([8] + [len(_prices(t.targets_now)) for t in trades])
     head = (
-        f"  {'SYM':<6} {'ACCT':<4} {'SIDE':<5} {'SHARES':>6}  {'IN':>8} {'ENTRY':>9} {'RVOL':>5} {'ADR1':>5}"
+        f"  {'SYM':<6} {'ACCT':<4} {'SIDE':<5} {'SHARES':>6}  {'IN':>{wi}} {'ENTRY':>9} {'RVOL':>5} {'ADR1':>5}"
         f"  {'OUT':>8} {'SH OUT':>6} {'EXIT':>9}  {'INIT STP':>8} {'LIMIT':>8}  {'CUR STP':>{ws}} {'TARGET':>{wt}}"
         f"  {'P&L':>9} {'R':>6}"
     )
     lines = [head]
-    blank_in = " " * len(f"  {'':<6} {'':<4} {'':<5} {'':>6}  {'':>8} {'':>9} {'':>5} {'':>5}")
+    blank_in = " " * len(f"  {'':<6} {'':<4} {'':<5} {'':>6}  {'':>{wi}} {'':>9} {'':>5} {'':>5}")
     total = 0.0
     for t in trades:
         for n, lot in enumerate(t.lots):
-            tin = f"{lot.time:%H:%M:%S}" if lot.time else "earlier"
+            tin = _tin(t, lot)
             rvol = f"{lot.rvol:.2f}" if lot.rvol is not None else "--"
             adr1 = f"{lot.adr1_pct:.1f}%" if lot.adr1_pct is not None else "--"
             stop = f"{lot.stop:.2f}" if lot.stop is not None else "--"
@@ -154,7 +172,7 @@ def format_trades(trades: list[Trade], color: Callable[[str, float], str] = lamb
                 f"  {t.symbol:<6} {_alias(t.account):<4} {t.direction:<5}" if n == 0
                 else f"  {'':<6} {'':<4} {'add':<5}"
             )
-            entry_cols = f"{name} {lot.shares:>6g}  {tin:>8} {_num(lot.price):>9} {rvol:>5} {adr1:>5}"
+            entry_cols = f"{name} {lot.shares:>6g}  {tin:>{wi}} {_num(lot.price):>9} {rvol:>5} {adr1:>5}"
             risk_cols = f"  {stop:>8} {limit:>8}"
             # Now: on the line for shares still held, blank beside an exit
             now_cols = f"  {_prices(t.stops_now):>{ws}} {_prices(t.targets_now):>{wt}}"
@@ -176,7 +194,8 @@ def format_trades(trades: list[Trade], color: Callable[[str, float], str] = lamb
     lines.append(f"{'net':>{len(blank_in) + 47 + ws + wt + 3}}  {color(f'{total:>+9,.2f}', total)}")
     lines.append(
         "  Each entry on its own line ('add' for a later one), its exits under it, matched oldest entry "
-        "first; P&L net of commissions. INIT STP and LIMIT are what each entry was sent with; CUR STP and "
+        "first; P&L net of commissions. A position carried in from an earlier day shows its entry, "
+        "with the date, when astor placed it and saw it fill. INIT STP and LIMIT are what each entry was sent with; CUR STP and "
         "TARGET what's working at IBKR now, on the line for shares still held ('/' between a split "
         "stop's prices); RVOL and ADR1 "
         "(today's range, % of price) at each entry."

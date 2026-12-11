@@ -186,6 +186,57 @@ def test_current_stop_and_target_for_what_is_held() -> None:
     check("the open line: both", lines[2], "open 6 -- 49.93 -- 50.80 53.19 -- --")
 
 
+def test_a_carried_entry_from_astors_own_records() -> None:
+    """GDX, 2026-12-11: bought overnight, sold the next morning; IBKR's
+    executions start at today, so only astor's own record has the entry."""
+    import tempfile
+    from datetime import date
+    from pathlib import Path
+
+    from astor.core.store import TriggerStore
+    from astor.core.trade_log import attach_carried
+    from astor.drivers.trades_report import format_trades
+
+    night = datetime(2026, 12, 10, 21, 5, tzinfo=ET)
+    store = TriggerStore(Path(tempfile.mkdtemp()) / "t.db")
+    store.start_run("r", "live", {})
+    for when, kind, price, x in [
+        (night - timedelta(minutes=1), "order_enter", 0.0, {"stop": 76.5, "limit": 78.3}),
+        (night, "order_fill", 78.10, {"qty": 50.0}),
+        (night, "order_fill", 99.0, {"qty": 5.0, "dry_run": True}),   # not real
+        (OPEN, "order_fill", 79.0, {"qty": 10.0}),                    # today's: in IBKR's fills
+    ]:
+        store.record_alert("r", kind, "GDX", "long", when, price, when,
+                           {"account": REG, "ok": True, "dry_run": False} | x)
+    store.commit()
+    records = store.earlier_entries(date(2026, 12, 1), date(2026, 12, 11))
+    check("the night's entry and fill only", [(r["kind"], r.get("price")) for r in records],
+          [("enter", None), ("fill", 78.10)])
+
+    def gdx(start=50):
+        [t] = round_trips([Fill(at(23), "GDX", REG, -50, 78.485, 1.0)], start={("GDX", REG): start})
+        return t
+
+    t = gdx()
+    attach_carried([t], records, {})
+    lot = t.lots[0]
+    check("time, price and stop", (lot.time, lot.price, lot.stop, lot.limit), (night, 78.10, 76.5, 78.3))
+    check("so P&L and R", (round(lot.pnl(lot.exits[0], "long"), 2), round(lot.r(lot.exits[0], "long"), 2)),
+          (18.25, 0.23))
+    row = [ln for ln in format_trades([t]) if "GDX" in ln][0]
+    check("IN with the date", "12-10 21:05" in row and "78.1 " in row, True)
+
+    t = gdx(start=60)
+    attach_carried([t], records, {})
+    check("10 shares unaccounted for: unknown", t.lots[0].price, None)
+    t = gdx()
+    attach_carried([t], records, {("GDX", REG): 81.0})
+    check("IBKR's average cost disagrees: unknown", t.lots[0].price, None)
+    t = gdx()
+    attach_carried([t], records, {("GDX", REG): 78.12})
+    check("agrees, commission in it", t.lots[0].price, 78.10)
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 

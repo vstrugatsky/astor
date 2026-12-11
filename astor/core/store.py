@@ -531,6 +531,39 @@ class TriggerStore:
             })
         return out
 
+    def earlier_entries(self, since: date, before: date) -> list[dict]:
+        """astor's own entries from `since` up to `before`, oldest first:
+        each fill it saw (order_fill) and each entry it sent (order_enter),
+        for a position carried into `before` -- one entered overnight, or
+        days ago. Rows: time, kind ('fill' | 'enter'), symbol, account,
+        direction, and qty and price for a fill, stop and limit for an
+        entry."""
+        rows = self.conn.execute(
+            "SELECT detection_ts, kind, symbol, direction, price, extras_json FROM alerts"
+            " WHERE kind IN ('order_fill', 'order_enter')"
+            " AND substr(detection_ts, 1, 10) >= ? AND substr(detection_ts, 1, 10) <= ?"
+            " ORDER BY detection_ts",
+            (since.isoformat(), before.isoformat()),
+        ).fetchall()
+        out = []
+        for ts, kind, symbol, direction, price, x in rows:
+            extras = json.loads(x)
+            when = datetime.fromisoformat(ts)
+            if when.date() >= before or not extras.get("account"):
+                continue
+            if not extras.get("ok") or extras.get("dry_run"):
+                continue
+            row = {"time": when, "symbol": symbol, "account": extras["account"], "direction": direction}
+            if kind == "order_fill":
+                if not extras.get("qty") or not price:
+                    continue
+                out.append(row | {"kind": "fill", "qty": float(extras["qty"]), "price": float(price)})
+            else:
+                stop, limit = extras.get("stop"), extras.get("limit")
+                out.append(row | {"kind": "enter", "stop": float(stop) if stop is not None else None,
+                                  "limit": float(limit) if limit is not None else None})
+        return out
+
     def purge_runs(self, keep: str | None = None) -> int:
         """Delete stored runs in place, leaving the database file itself alone.
 
