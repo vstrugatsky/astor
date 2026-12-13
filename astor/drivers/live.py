@@ -54,6 +54,7 @@ from astor.core.price_alerts import (
     ALERTS_FROM,
     AlertSpec,
     PriceAlertBook,
+    band,
     reference,
     side,
 )
@@ -909,7 +910,7 @@ class LiveDriver:
         if now is None and spec.kind in ("price", "ma") and levels is not None:
             now = levels.prev_close or None
         ref = reference(spec, now, levels, ind) if now is not None else None
-        start = side(spec, now, ref) if now is not None else None
+        start = side(spec, now, ref, band(levels)) if now is not None else None
         if spec.kind == "ma" and (levels is None or len(levels.closes) < (spec.ma or 0) - 1):
             have = len(levels.closes) if levels is not None else 0
             return f"{sym} has {have} daily closes -- not enough for ma{spec.ma}."
@@ -919,7 +920,9 @@ class LiveDriver:
         if now is not None and ref is not None:
             where = f" -- now {now:.2f} vs {ref:.2f}"
             if start:
-                where += ", already there: fires after a close back across"
+                where += ", already there: fires after it's been 0.05 ADR back and crosses again"
+            elif start is None and now != ref:
+                where += ", within 0.05 ADR: fires once it's been 0.05 ADR away and crosses"
         return f"alert set: {_bold(sym)} {spec.label()}{where}"
 
     def remove_price_alerts(self, symbol: str, spec: AlertSpec | None = None) -> str:

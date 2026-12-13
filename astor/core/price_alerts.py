@@ -9,8 +9,11 @@ with no IBKR in it, so every rule here is testable on hand-built input.
     alert SYM s, < 345, < ma50      several at once, ', ' between
 
 Each fires on the close that crosses: a close on the condition's side after
-one on the other side. A condition already true when the alert is set waits
-for a close back across first. Alerts re-arm -- every crossing fires -- and
+one at least 0.05 ADR(14) on the other side. The level is the trader's
+support or resistance, so the crossing itself needs nothing past it; the
+approach does, so chop right at the level is one alert (PL < 11.69 crossed
+9 times on 2026-12-11 without it). A condition already true when the alert
+is set, or within that 0.05 of it, waits for price to come from 0.05 away. Alerts re-arm -- every crossing fires -- and
 last for the session only -- or, set ahead of time, in a file `live` reads
 at the start (`--alerts-file`): one per line, as typed after `alert`.
 
@@ -65,6 +68,8 @@ BIAS_DAY_ADR = 0.05     # past the prior close, as BIAS_AVWAP_ADR
 REVERSAL_LEG_ADR = 0.4  # the move against the bias
 REVERSAL_BACK_ADR = 0.2  # and back
 _BIAS_WORDS = {"l": ">", "long": ">", "s": "<", "short": "<"}
+# How far the other side of its level a plain alert has to have been to arm
+PRICE_BAND_ADR = 0.05
 # No alert on a bar starting before this; see the module docstring
 ALERTS_FROM = time(9, 34)
 
@@ -153,12 +158,19 @@ def reference(
     return levels.prev_close or None
 
 
-def side(spec: AlertSpec, price: float, ref: float | None) -> bool | None:
-    """True on the condition's side, False on the other, None when it
-    can't be told -- no level, or exactly on it (which changes nothing)."""
+def side(spec: AlertSpec, price: float, ref: float | None, band: float = 0.0) -> bool | None:
+    """True on the condition's side, False more than `band` on the other,
+    None when that can't be told or changes nothing -- no level, exactly on
+    it, or the other side but within `band` of it."""
     if ref is None or price == ref:
         return None
-    return price > ref if spec.op == ">" else price < ref
+    past = price - ref if spec.op == ">" else ref - price
+    return True if past > 0 else False if past < -band else None
+
+
+def band(levels: DailyLevels | None) -> float:
+    """PRICE_BAND_ADR in dollars; none without an ADR."""
+    return PRICE_BAND_ADR * levels.adr if levels is not None and levels.adr else 0.0
 
 
 @dataclass
@@ -226,7 +238,7 @@ class PriceAlertBook:
             if a.spec.symbol != symbol:
                 continue
             ref = reference(a.spec, close, levels, indicators)
-            now = side(a.spec, close, ref)
+            now = side(a.spec, close, ref, band(levels))
             if now is None:
                 continue
             if now and a.last is False:

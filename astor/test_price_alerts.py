@@ -136,7 +136,7 @@ def test_live_sets_from_the_last_close() -> None:
         return re.sub(r"\x1b\[[0-9;]*m", "", t)
 
     out = plain(d.add_price_alert(scanner, parse_alert("XYZ > 150")))
-    check("already over", out, "alert set: XYZ > 150.00 -- now 151.00 vs 150.00, already there: fires after a close back across")
+    check("already over", out, "alert set: XYZ > 150.00 -- now 151.00 vs 150.00, already there: fires after it's been 0.05 ADR back and crosses again")
     check("starts on the true side", d.price_alerts.alerts[0].last, True)
     out = plain(d.add_price_alert(scanner, parse_alert("PRE > 150")))
     check("pre-market: from the prior close", (out.endswith("now 148.00 vs 150.00"), d.price_alerts.alerts[1].last), (True, False))
@@ -361,6 +361,20 @@ def test_nothing_before_934_but_nothing_lost() -> None:
     book.add(parse_alert("XYZ > 100"), start=False)
     got = [len(book.on_close("XYZ", b.close, None, None, quiet=b.start.time() < time(9, 34))) for b in held]
     check("a price alert waits the same way", got, [0, 0, 0, 0, 1])
+
+
+def test_a_level_arms_from_005_adr_away_and_fires_right_at_it() -> None:
+    """PL < 11.69, 2026-12-11: nine crossings of a level chopped around.
+    ADR 3.00 here, so arming takes a close 0.15 the other side; the
+    crossing itself, any close past the level."""
+    book = PriceAlertBook()
+    book.add(parse_alert("XYZ < 100"), start=False)
+    closes = [99.99, 100.05, 99.98, 100.1, 99.9, 100.2, 99.95]
+    got = [len(book.on_close("XYZ", c, _levels(), None)) for c in closes]
+    check("fires at 99.99; chop inside 0.15 is quiet; from 100.20 it fires again", got,
+          [1, 0, 0, 0, 0, 0, 1])
+    check("within the band on the far side: not armed", side(parse_alert("XYZ < 100"), 100.1, 100.0, 0.15), None)
+    check("past it: armed", side(parse_alert("XYZ < 100"), 100.2, 100.0, 0.15), False)
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
