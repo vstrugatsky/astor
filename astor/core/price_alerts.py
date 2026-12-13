@@ -25,7 +25,8 @@ long (a short mirrors it):
     avwap     a close more than 0.05 ADR above AVWAP, from below AVWAP --
               AVT's crossing threshold, without its volume. Re-arms on a
               close back below AVWAP, so chop around the line is one alert.
-    r2g       a close more than 0.1 ADR above the prior close, from red.
+    r2g       a close more than 0.05 ADR above the prior close, from red --
+              the AVWAP threshold.
               Re-arms on a red close.
     reversal  a drop of 0.4 ADR, highest high to lowest low after it, then
               a close 0.2 ADR off that low on a later bar. The next needs a
@@ -54,7 +55,7 @@ ALERT_USAGE = (
 )
 # The bias signals, in ADR(14) dollars
 BIAS_AVWAP_ADR = 0.05   # past AVWAP: AVT's recovery_adr
-BIAS_DAY_ADR = 0.1      # past the prior close
+BIAS_DAY_ADR = 0.05     # past the prior close, as BIAS_AVWAP_ADR
 REVERSAL_LEG_ADR = 0.4  # the move against the bias
 REVERSAL_BACK_ADR = 0.2  # and back
 _BIAS_WORDS = {"l": ">", "long": ">", "s": "<", "short": "<"}

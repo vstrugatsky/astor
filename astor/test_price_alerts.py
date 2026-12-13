@@ -234,16 +234,16 @@ def test_bias_avwap_cross() -> None:
     check("short: down through", [("avwap" in g) for g in got], [False, False, True])
 
 
-def test_bias_red_to_green_past_a_tenth_of_adr() -> None:
+def test_bias_red_to_green_past_a_twentieth_of_adr() -> None:
     from astor.core.price_alerts import BiasWatch
 
     w = BiasWatch(parse_alert("XYZ l"))
-    closes = [99.5, 100.2, 100.35, 100.1, 100.5, 99.9, 100.31]
+    closes = [99.5, 100.1, 100.2, 100.05, 100.3, 99.9, 100.16]
     got = _run(w, _bars(*[(c, c, c) for c in closes]))
-    check("0.30 past the prior close, from red; again only after red", [("r2g" in g) for g in got],
+    check("0.15 past the prior close, from red; again only after red", [("r2g" in g) for g in got],
           [False, False, True, False, False, False, True])
     w = BiasWatch(parse_alert("XYZ s"))
-    got = _run(w, _bars(*[(c, c, c) for c in (100.5, 99.8, 99.6)]))
+    got = _run(w, _bars(*[(c, c, c) for c in (100.5, 99.9, 99.8)]))
     check("short: g2r", got, [[], [], ["g2r"]])
 
 
@@ -323,9 +323,10 @@ def test_bias_through_the_driver() -> None:
             d._on_price_alerts(scanner, bar, "run", store)
     finally:
         live._print_alert = keep
-    check("recorded", recorded, [("bias_alert", "long", "avwap")])
+    check("recorded: both crossed on the one bar", recorded,
+          [("bias_alert", "long", "avwap"), ("bias_alert", "long", "r2g")])
     check("shown", shown[0].endswith("BIAS ALERT XYZ long: crossed AVWAP 100.00, close 100.20"), True)
-    check("listed", [plain(x) for x in d.price_alert_lines()], ["  XYZ    long bias  avwap 1x"])
+    check("listed", [plain(x) for x in d.price_alert_lines()], ["  XYZ    long bias  avwap 1x, r2g 1x"])
     check("unalert takes it", plain(d.remove_price_alerts("XYZ")), "removed: XYZ long bias")
 
 
