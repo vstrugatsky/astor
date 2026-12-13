@@ -5,6 +5,8 @@ with no IBKR in it, so every rule here is testable on hand-built input.
     alert SYM > avwap | < avwap     ... past today's AVWAP
     alert SYM > ma50 | < ma20       ... past an N-day moving average, ma2 to ma200 (50ma too)
     alert SYM g2r | r2g             green to red / red to green on the day
+    alert SYM s | l                 a bias, short or long: see below
+    alert SYM s, < 345, < ma50      several at once, ', ' between
 
 Each fires on the close that crosses: a close on the condition's side after
 one on the other side. A condition already true when the alert is set waits
@@ -15,6 +17,23 @@ at the start (`--alerts-file`): one per line, as typed after `alert`.
 The moving average is the one a chart draws on a daily bar still forming:
 the last N-1 daily closes and the price now. 'Green' and 'red' are against
 the prior session's close.
+
+A bias -- the way the trader means to trade the name -- alerts when price
+starts going that way, on three signals, each in ADR(14) dollars. For a
+long (a short mirrors it):
+
+    avwap     a close more than 0.05 ADR above AVWAP, from below AVWAP --
+              AVT's crossing threshold, without its volume. Re-arms on a
+              close back below AVWAP, so chop around the line is one alert.
+    r2g       a close more than 0.1 ADR above the prior close, from red.
+              Re-arms on a red close.
+    reversal  a drop of 0.4 ADR, highest high to lowest low after it, then
+              a close 0.2 ADR off that low on a later bar. The next needs a
+              fresh drop from a high made after it.
+
+Regular-hours bars only, which are all live is sent. A price or MA alert
+set beside a bias ('AAPL s, < 345') is its own alert, whatever the bias:
+the bias doesn't gate it. Alerts only -- no entry, stop or size yet.
 """
 
 from __future__ import annotations
@@ -23,23 +42,30 @@ from dataclasses import dataclass, field
 
 from astor.core.indicators import SessionIndicators
 from astor.core.order_entry import CommandError, round_to_tick
-from astor.core.types import DailyLevels
+from astor.core.types import BarEvent, DailyLevels
 
 # The longest moving average: replay's MA_CLOSES keeps the daily closes for it.
 MA_MAX = 200
 
 ALERT_USAGE = (
-    "alert SYM > PRICE|avwap|maN, alert SYM < PRICE|avwap|maN (ma2 to ma200), alert SYM g2r|r2g"
-    "  e.g. 'alert NVDA > 150', 'alert QCOM < avwap', 'alert NVDA r2g'"
+    "alert SYM > PRICE|avwap|maN, alert SYM < PRICE|avwap|maN (ma2 to ma200), alert SYM g2r|r2g,"
+    " alert SYM l|s (a long or short bias), several with ', '"
+    "  e.g. 'alert NVDA > 150', 'alert QCOM < avwap', 'alert AAPL s, < 345'"
 )
+# The bias signals, in ADR(14) dollars
+BIAS_AVWAP_ADR = 0.05   # past AVWAP: AVT's recovery_adr
+BIAS_DAY_ADR = 0.1      # past the prior close
+REVERSAL_LEG_ADR = 0.4  # the move against the bias
+REVERSAL_BACK_ADR = 0.2  # and back
+_BIAS_WORDS = {"l": ">", "long": ">", "s": "<", "short": "<"}
 
 
 @dataclass(frozen=True)
 class AlertSpec:
     symbol: str
-    # 'price' | 'avwap' | 'ma' | 'g2r' | 'r2g'
+    # 'price' | 'avwap' | 'ma' | 'g2r' | 'r2g' | 'bias'
     kind: str
-    # '>' or '<'; g2r is '<' the prior close, r2g '>' it
+    # '>' or '<'; g2r is '<' the prior close, r2g '>' it; a long bias '>'
     op: str
     price: float | None = None
     ma: int | None = None
@@ -47,6 +73,8 @@ class AlertSpec:
     def label(self) -> str:
         if self.kind in ("g2r", "r2g"):
             return self.kind
+        if self.kind == "bias":
+            return "long bias" if self.op == ">" else "short bias"
         what = (
             f"{self.price:.2f}" if self.kind == "price"
             else "avwap" if self.kind == "avwap" else f"ma{self.ma}"
@@ -61,8 +89,10 @@ def parse_alert(rest: str) -> AlertSpec:
     symbol = tokens[0].upper().replace(".", " ")
     if len(tokens) == 2:
         word = tokens[1].lower()
+        if word in _BIAS_WORDS:
+            return AlertSpec(symbol, "bias", _BIAS_WORDS[word])
         if word not in ("g2r", "r2g"):
-            raise CommandError(f"'{tokens[1]}' isn't g2r or r2g; {ALERT_USAGE}")
+            raise CommandError(f"'{tokens[1]}' isn't g2r, r2g, l or s; {ALERT_USAGE}")
         return AlertSpec(symbol, word, "<" if word == "g2r" else ">")
     if len(tokens) != 3 or tokens[1] not in (">", "<"):
         raise CommandError(ALERT_USAGE)
@@ -84,6 +114,13 @@ def parse_alert(rest: str) -> AlertSpec:
     if price <= 0:
         raise CommandError("the price must be above 0")
     return AlertSpec(symbol, "price", op, price=round_to_tick(price))
+
+
+def parse_alerts(rest: str) -> list[AlertSpec]:
+    """'AAPL s, < 345, < ma50': the symbol once, then ', ' between alerts."""
+    first, *more = rest.split(",")
+    head = parse_alert(first)
+    return [head] + [parse_alert(f"{head.symbol} {part}") for part in more if part.strip()]
 
 
 def reference(
@@ -126,6 +163,17 @@ class PriceAlert:
 @dataclass
 class PriceAlertBook:
     alerts: list[PriceAlert] = field(default_factory=list)
+    # One bias a symbol: setting the other way replaces it
+    biases: dict[str, BiasWatch] = field(default_factory=dict)
+
+    def set_bias(self, spec: AlertSpec) -> tuple[BiasWatch | None, AlertSpec | None]:
+        """(the new watch, the bias it replaced); no watch when the same
+        bias is already set."""
+        old = self.biases.get(spec.symbol)
+        if old is not None and old.spec == spec:
+            return None, None
+        self.biases[spec.symbol] = BiasWatch(spec)
+        return self.biases[spec.symbol], old.spec if old is not None else None
 
     def add(self, spec: AlertSpec, start: bool | None) -> PriceAlert | None:
         """Set an alert, starting from the side `start` says the price is
@@ -136,10 +184,24 @@ class PriceAlertBook:
         self.alerts.append(alert)
         return alert
 
-    def remove(self, symbol: str, spec: AlertSpec | None = None) -> list[PriceAlert]:
+    def remove(self, symbol: str, spec: AlertSpec | None = None) -> list[AlertSpec]:
+        """`symbol`'s alerts and bias, or just `spec`; what was removed."""
         gone = [a for a in self.alerts if a.spec.symbol == symbol and spec in (None, a.spec)]
         self.alerts = [a for a in self.alerts if a not in gone]
-        return gone
+        removed = [a.spec for a in gone]
+        bias = self.biases.get(symbol)
+        if bias is not None and spec in (None, bias.spec):
+            removed.append(self.biases.pop(symbol).spec)
+        return removed
+
+    def on_bar(
+        self, bar: BarEvent, levels: DailyLevels | None, indicators: SessionIndicators | None,
+    ) -> list[tuple[BiasWatch, str, str]]:
+        """One completed bar against the symbol's bias: (watch, signal, what)."""
+        watch = self.biases.get(bar.symbol)
+        if watch is None:
+            return []
+        return [(watch, name, what) for name, what in watch.on_bar(bar, levels, indicators)]
 
     def on_close(
         self, symbol: str, close: float, levels: DailyLevels | None,
@@ -173,7 +235,94 @@ def parse_alert_file(text: str) -> tuple[list[AlertSpec], list[str]]:
         if not line:
             continue
         try:
-            specs.append(parse_alert(line))
+            specs.extend(parse_alerts(line))
         except CommandError as e:
             errors.append(f"line {n} '{line}': {e}")
     return specs, errors
+
+
+@dataclass
+class BiasWatch:
+    """A bias on one symbol and the state of its three signals."""
+
+    spec: AlertSpec
+    # Armed: the price was last on the far side -- below AVWAP, or red,
+    # for a long -- so the next crossing counts.
+    avwap_armed: bool = False
+    day_armed: bool = False
+    # The reversal's leg: the extreme the move against the bias started
+    # from (the high, for a long) and the furthest it has got since.
+    start: float | None = None
+    far: float | None = None
+    fired: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def long(self) -> bool:
+        return self.spec.op == ">"
+
+    def _past(self, a: float, b: float) -> float:
+        """How far `a` is past `b` the bias's way."""
+        return a - b if self.long else b - a
+
+    def seed(self, close: float | None, levels: DailyLevels | None,
+             ind: SessionIndicators | None) -> None:
+        """Where things stand when the bias is set: which crossings are
+        already armed, and the day's leg so far -- a drop from the high
+        before the low counts for a long set after it."""
+        avwap = ind.avwap if ind is not None else None
+        if close is not None and avwap is not None:
+            self.avwap_armed = self._past(close, avwap) < 0
+        if close is not None and levels is not None and levels.prev_close:
+            self.day_armed = self._past(close, levels.prev_close) < 0
+        if ind is None or ind.session_high is None or ind.session_low is None:
+            return
+        hi, lo = (ind.session_high, ind.session_low)
+        hi_at, lo_at = ind.session_high_at, ind.session_low_at
+        start, far = (hi, lo) if self.long else (lo, hi)
+        start_at, far_at = (hi_at, lo_at) if self.long else (lo_at, hi_at)
+        self.start = start
+        if start_at is not None and far_at is not None and far_at > start_at:
+            self.far = far
+
+    def on_bar(self, bar: BarEvent, levels: DailyLevels | None,
+               ind: SessionIndicators | None) -> list[tuple[str, str]]:
+        """One completed bar: the signals it fired, each (name, what)."""
+        if levels is None or not levels.adr:
+            return []
+        adr, close, out = levels.adr, bar.close, []
+
+        avwap = ind.avwap if ind is not None else None
+        if avwap is not None:
+            if self._past(close, avwap) < 0:
+                self.avwap_armed = True
+            elif self.avwap_armed and self._past(close, avwap) > BIAS_AVWAP_ADR * adr:
+                self.avwap_armed = False
+                out.append(("avwap", f"crossed AVWAP {avwap:.2f}"))
+
+        pc = levels.prev_close
+        if pc:
+            if self._past(close, pc) < 0:
+                self.day_armed = True
+            elif self.day_armed and self._past(close, pc) > BIAS_DAY_ADR * adr:
+                self.day_armed = False
+                out.append(("r2g" if self.long else "g2r",
+                            f"{'red to green' if self.long else 'green to red'} past {pc:.2f}"))
+
+        # The reversal: a long's leg starts at a high, runs to a low.
+        start_px, far_px = (bar.high, bar.low) if self.long else (bar.low, bar.high)
+        if self.start is None or self._past(self.start, start_px) < 0:
+            self.start, self.far = start_px, None   # a new high: the leg starts over
+        # The low has to be an earlier bar's: one bar's wick down and close
+        # back is the bar, not a reversal (PL's opening minutes, 2026-12-11).
+        on_this_bar = self.far is None or self._past(self.far, far_px) > 0
+        if on_this_bar:
+            self.far = far_px
+        leg = self._past(self.start, self.far)
+        back = self._past(close, self.far)
+        if not on_this_bar and leg >= REVERSAL_LEG_ADR * adr and back >= REVERSAL_BACK_ADR * adr:
+            out.append(("reversal", f"reversal: {leg / adr:.2f}x ADR {'down' if self.long else 'up'} "
+                                    f"from {self.start:.2f} to {self.far:.2f}, back {back / adr:.2f}x"))
+            self.start, self.far = start_px, None   # the next needs a fresh leg
+        for name, _ in out:
+            self.fired[name] = self.fired.get(name, 0) + 1
+        return out

@@ -60,7 +60,7 @@ from astor.core.order_entry import (
     parse_stop,
     parse_target,
 )
-from astor.core.price_alerts import parse_alert, parse_alert_file
+from astor.core.price_alerts import parse_alert, parse_alert_file, parse_alerts
 from astor.core.scanner import Scanner
 from astor.core.setups import ALL_SETUPS, SETUPS_BY_NAME, pace_label, rev_rvol_threshold
 from astor.core.store import TriggerStore
@@ -1208,7 +1208,8 @@ _CONSOLE_COMMANDS = (
     "(e.g. 'trail XYZ 1.5R 35% gb 35% avwap 30% be close exit'; track takes the same), "
     "'untrail SYM [ACCOUNT]', 'untrack SYM [ACCOUNT]', "
     "'positions', 'trades', 'mute', 'unmute', 'pause SETUP SYM1,SYM2', 'resume [SETUP] SYM1,SYM2', "
-    "'alert SYM > P|avwap|ma50', 'alert SYM < ...', 'alert SYM g2r|r2g' (on a 1-min close crossing; "
+    "'alert SYM > P|avwap|ma50', 'alert SYM < ...', 'alert SYM g2r|r2g', 'alert SYM l|s' (a bias: "
+    "avwap, r2g/g2r and reversal alerts its way), 'alert AAPL s, < 345' (on a 1-min close crossing; "
     "re-arms; this session only), 'alerts', 'unalert SYM [> P ...]', "
     "'list', 'quit'.\n"
     "Orders ([ACCOUNT] = ira/reg/ID): "
@@ -1417,18 +1418,19 @@ async def _live_console(
                     print(f"  {sym}: trail had already sent its exit -- check the position")
         elif cmd == "alert":
             try:
-                spec = parse_alert(rest)
+                specs = parse_alerts(rest)
             except CommandError as e:
                 print(f"  {e}")
                 continue
-            print(f"  {driver.add_price_alert(scanner, spec)}")
+            for spec in specs:
+                print(f"  {driver.add_price_alert(scanner, spec)}")
         elif cmd == "alerts":
             for line in driver.price_alert_lines():
                 print(line)
         elif cmd == "unalert":
             words = rest.split(maxsplit=1)
             if not words:
-                print("  Usage: unalert SYM [> 150 | < avwap | g2r ...]  (no condition: all of SYM's)")
+                print("  Usage: unalert SYM [> 150 | < avwap | g2r | s ...]  (no condition: all of SYM's, bias too)")
                 continue
             spec = None
             if len(words) > 1:

@@ -185,6 +185,150 @@ def test_mute_silences_price_alerts() -> None:
     check("shown both times, the bell only unmuted", bells, [False, True])
 
 
+def _bars(*hlc):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from astor.core.types import BarEvent
+
+    t0 = datetime(2026, 12, 14, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+    return [BarEvent("XYZ", t0 + timedelta(minutes=i), t0 + timedelta(minutes=i + 1), c, h, lo, c, 1000.0)
+            for i, (h, lo, c) in enumerate(hlc)]
+
+
+def _run(watch, bars, ind=None):
+    from types import SimpleNamespace as NS
+
+    ind = ind or NS(avwap=None)
+    return [[name for name, _ in watch.on_bar(b, _levels(), ind)] for b in bars]
+
+
+def test_bias_parsing() -> None:
+    from astor.core.price_alerts import parse_alert_file, parse_alerts
+
+    check("short", parse_alert("AAPL s"), AlertSpec("AAPL", "bias", "<"))
+    check("long, spelled out", parse_alert("aapl long"), AlertSpec("AAPL", "bias", ">"))
+    check("with conditions: each its own", parse_alerts("AAPL s, < 345, < ma50"), [
+        AlertSpec("AAPL", "bias", "<"), AlertSpec("AAPL", "price", "<", price=345.0),
+        AlertSpec("AAPL", "ma", "<", ma=50),
+    ])
+    check("label", parse_alert("AAPL s").label(), "short bias")
+    check("in the file too", parse_alert_file("AAPL l, > ma20  # swing\n")[0],
+          [AlertSpec("AAPL", "bias", ">"), AlertSpec("AAPL", "ma", ">", ma=20)])
+    raises("not a bias", parse_alert, "AAPL x")
+
+
+def test_bias_avwap_cross() -> None:
+    """ADR 3.00, so the cross is 0.15 past AVWAP; back below AVWAP re-arms."""
+    from types import SimpleNamespace as NS
+
+    from astor.core.price_alerts import BiasWatch
+
+    w = BiasWatch(parse_alert("XYZ l"))
+    closes = [99.9, 100.1, 100.2, 100.05, 100.3, 99.95, 100.16]
+    got = _run(w, _bars(*[(c, c, c) for c in closes]), NS(avwap=100.0))
+    check("crossed, held, re-armed, crossed", [("avwap" in g) for g in got],
+          [False, False, True, False, False, False, True])
+    w = BiasWatch(parse_alert("XYZ s"))
+    got = _run(w, _bars(*[(c, c, c) for c in (100.2, 99.9, 99.8)]), NS(avwap=100.0))
+    check("short: down through", [("avwap" in g) for g in got], [False, False, True])
+
+
+def test_bias_red_to_green_past_a_tenth_of_adr() -> None:
+    from astor.core.price_alerts import BiasWatch
+
+    w = BiasWatch(parse_alert("XYZ l"))
+    closes = [99.5, 100.2, 100.35, 100.1, 100.5, 99.9, 100.31]
+    got = _run(w, _bars(*[(c, c, c) for c in closes]))
+    check("0.30 past the prior close, from red; again only after red", [("r2g" in g) for g in got],
+          [False, False, True, False, False, False, True])
+    w = BiasWatch(parse_alert("XYZ s"))
+    got = _run(w, _bars(*[(c, c, c) for c in (100.5, 99.8, 99.6)]))
+    check("short: g2r", got, [[], [], ["g2r"]])
+
+
+def test_bias_reversal() -> None:
+    """ADR 3.00: a 1.20 drop from the high, then 0.60 back up."""
+    from astor.core.price_alerts import BiasWatch
+
+    w = BiasWatch(parse_alert("XYZ l"))
+    bars = _bars(
+        (110.0, 109.8, 109.9),   # the high
+        (109.9, 108.5, 108.6),
+        (108.7, 108.6, 108.65),  # low 108.5: a 1.50 drop
+        (109.0, 108.8, 109.0),   # 0.50 back: not yet
+        (109.2, 109.0, 109.15),  # 0.65 back: fires
+        (109.5, 109.3, 109.4),   # no fresh drop since
+    )
+    got = _run(w, bars)
+    check("fires once", [("reversal" in g) for g in got], [False, False, False, False, True, False])
+    check("counted", w.fired, {"reversal": 1})
+    w = BiasWatch(parse_alert("XYZ l"))
+    got = _run(w, _bars((110.0, 109.8, 109.9), (109.9, 109.0, 109.1), (109.8, 109.6, 109.7)))
+    check("a 1.00 drop is too small", [("reversal" in g) for g in got], [False, False, False])
+    w = BiasWatch(parse_alert("XYZ l"))
+    got = _run(w, _bars((110.0, 108.5, 109.2)))
+    check("all in one bar: a wick, not a reversal", got, [[]])
+    w = BiasWatch(parse_alert("XYZ s"))
+    got = _run(w, _bars((90.2, 90.0, 90.1), (91.6, 90.1, 91.5), (91.5, 90.8, 90.85)))
+    check("short: up 1.60 from the low, 0.75 back down", [("reversal" in g) for g in got],
+          [False, False, True])
+
+
+def test_bias_seeds_from_the_day_so_far() -> None:
+    """Set after the morning's drop: the leg is already there."""
+    from datetime import datetime
+    from types import SimpleNamespace as NS
+    from zoneinfo import ZoneInfo
+
+    from astor.core.price_alerts import BiasWatch
+
+    et = ZoneInfo("America/New_York")
+    ind = NS(avwap=101.0, session_high=104.0, session_low=102.0,
+             session_high_at=datetime(2026, 12, 14, 9, 35, tzinfo=et),
+             session_low_at=datetime(2026, 12, 14, 9, 50, tzinfo=et))
+    w = BiasWatch(parse_alert("XYZ l"))
+    w.seed(102.3, _levels(), ind)
+    check("leg from the high, avwap not armed: above it", (w.start, w.far, w.avwap_armed, w.day_armed),
+          (104.0, 102.0, False, False))
+    got = _run(w, _bars((102.7, 102.4, 102.65)), ind)
+    check("0.65 back off 102.00: fires", got, [["reversal"]])
+
+
+def test_bias_through_the_driver() -> None:
+    import re
+    from types import SimpleNamespace as NS
+
+    import astor.drivers.live as live
+    from astor.drivers.live import LiveDriver
+
+    d = LiveDriver.__new__(LiveDriver)
+    d.price_alerts, d._subs, d._pending, d.muted = PriceAlertBook(), {"XYZ": None}, set(), False
+    scanner = NS(levels={"XYZ": _levels()}, indicators={"XYZ": NS(
+        last_close=99.5, avwap=100.0, session_high=None, session_low=None)})
+
+    def plain(t):
+        return re.sub(r"\x1b\[[0-9;]*m", "", t)
+
+    out = plain(d.add_price_alert(scanner, parse_alert("XYZ s")))
+    check("set", out, "bias set: XYZ short bias -- ADR 3.00: avwap, g2r, reversal")
+    out = plain(d.add_price_alert(scanner, parse_alert("XYZ l")))
+    check("flipped", out.startswith("bias set: XYZ long bias (was short bias)"), True)
+    recorded, shown = [], []
+    store = NS(record_alert=lambda *a, **k: recorded.append((a[1], a[3], a[7]["signal"])), commit=lambda: None)
+    keep = live._print_alert
+    live._print_alert = lambda text, bell=True: shown.append(plain(text))
+    try:
+        for bar in _bars((100.2, 100.2, 100.2)):
+            d._on_price_alerts(scanner, bar, "run", store)
+    finally:
+        live._print_alert = keep
+    check("recorded", recorded, [("bias_alert", "long", "avwap")])
+    check("shown", shown[0].endswith("BIAS ALERT XYZ long: crossed AVWAP 100.00, close 100.20"), True)
+    check("listed", [plain(x) for x in d.price_alert_lines()], ["  XYZ    long bias  avwap 1x"])
+    check("unalert takes it", plain(d.remove_price_alerts("XYZ")), "removed: XYZ long bias")
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 

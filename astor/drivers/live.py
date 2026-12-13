@@ -892,6 +892,14 @@ class LiveDriver:
         levels = scanner.levels.get(sym)
         ind = scanner.indicators.get(sym)
         now = ind.last_close if ind is not None else None
+        if spec.kind == "bias":
+            watch, replaced = self.price_alerts.set_bias(spec)
+            if watch is None:
+                return f"{sym} {spec.label()} is already set."
+            watch.seed(now, levels, ind)
+            was = f" (was {replaced.label()})" if replaced is not None else ""
+            adr = f" -- ADR {levels.adr:.2f}" if levels is not None and levels.adr else " -- no ADR yet, so no signals"
+            return f"bias set: {_bold(sym)} {spec.label()}{was}{adr}: avwap, {'r2g' if spec.op == '>' else 'g2r'}, reversal"
         if now is None and spec.kind in ("price", "ma") and levels is not None:
             now = levels.prev_close or None
         ref = reference(spec, now, levels, ind) if now is not None else None
@@ -912,17 +920,21 @@ class LiveDriver:
         gone = self.price_alerts.remove(symbol, spec)
         if not gone:
             return f"No {symbol} alert{' ' + spec.label() if spec else ''} set."
-        return f"removed: {', '.join(f'{symbol} {a.spec.label()}' for a in gone)}"
+        return f"removed: {', '.join(f'{symbol} {g.label()}' for g in gone)}"
 
     def price_alert_lines(self) -> list[str]:
-        if not self.price_alerts.alerts:
+        book = self.price_alerts
+        if not book.alerts and not book.biases:
             return ["No price alerts set."]
+        rows = [(a.spec.symbol, 1, a.spec.label(), f"  fired {a.fired}x" if a.fired else "")
+                for a in book.alerts]
+        rows += [(w.spec.symbol, 0, w.spec.label(),
+                  "  " + ", ".join(f"{k} {n}x" for k, n in sorted(w.fired.items())) if w.fired else "")
+                 for w in book.biases.values()]
         lines = []
-        for a in sorted(self.price_alerts.alerts, key=lambda a: a.spec.symbol):
-            sym = a.spec.symbol
+        for sym, _, label, fired in sorted(rows):
             watched = "" if sym in self._subs or sym in self._pending else "  (not watched)"
-            fired = f"  fired {a.fired}x" if a.fired else ""
-            lines.append(f"  {_symbol(sym)} {a.spec.label()}{fired}{watched}")
+            lines.append(f"  {_symbol(sym)} {label}{fired}{watched}")
         return lines
 
     def _on_price_alerts(
@@ -944,6 +956,21 @@ class LiveDriver:
                 f"[{bar.start:%H:%M:%S} ET] {_accent('PRICE ALERT', _ANSI_PURPLE)} {_bold(sym)} "
                 f"{alert.spec.label()}: close {_bold(f'{bar.close:.2f}')}"
                 + ("" if alert.spec.kind == "price" else f" ({ref:.2f})"),
+                not self.muted,
+            )
+        for watch, signal, what in self.price_alerts.on_bar(
+            bar, scanner.levels.get(sym), scanner.indicators.get(sym)
+        ):
+            direction = "long" if watch.long else "short"
+            store.record_alert(
+                run_id, "bias_alert", sym, direction, bar.start, bar.close, datetime.now(ET),
+                {"signal": signal, "what": what, "fired": watch.fired[signal]},
+                bar_end=bar.end,
+            )
+            store.commit()
+            _print_alert(
+                f"[{bar.start:%H:%M:%S} ET] {_accent('BIAS ALERT', _ANSI_PURPLE)} {_bold(sym)} "
+                f"{direction}: {what}, close {_bold(f'{bar.close:.2f}')}",
                 not self.muted,
             )
 
