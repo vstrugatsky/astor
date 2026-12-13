@@ -50,7 +50,7 @@ def test_parse() -> None:
     check("label", parse_alert("NVDA < 150.5").label(), "< 150.50")
     raises("no condition", parse_alert, "NVDA")
     raises("no op", parse_alert, "NVDA 150")
-    raises("ma200 is past what's fetched", parse_alert, "NVDA > ma200")
+    raises("ma201 is past what's fetched", parse_alert, "NVDA > ma201")
     raises("not a level", parse_alert, "NVDA > vwap")
     raises("unknown word", parse_alert, "NVDA g2g")
 
@@ -102,6 +102,11 @@ def test_moving_average_includes_the_price_now() -> None:
     check("ma50", reference(spec, 60.0, lv, None), (sum(range(2, 51)) + 60.0) / 50)
     check("ma3", reference(parse_alert("XYZ > ma3"), 60.0, lv, None), (49 + 50 + 60) / 3)
     check("too few closes", reference(spec, 60.0, _levels(closes=(1.0, 2.0)), None), None)
+    year = _levels(closes=tuple(float(c) for c in range(1, 201)))  # 1..200
+    check("ma200", reference(parse_alert("XYZ < ma200"), 60.0, year, None), (sum(range(2, 201)) + 60.0) / 200)
+    check("ma10 and ma20", (parse_alert("XYZ > ma10").ma, parse_alert("XYZ < 20ma").ma), (10, 20))
+    check("ma200 with 50 closes: not yet", reference(parse_alert("XYZ < ma200"), 60.0, lv, None), None)
+    raises("past ma200", parse_alert, "XYZ > ma201")
     check("side", side(spec, 30.0, reference(spec, 30.0, lv, None)), True)
 
 

@@ -65,8 +65,9 @@ REQUIRED_LEVEL_KEYS = {
     "session", "pdh", "pdl", "adr_pct", "prev_close", "adr_sessions", "adv", "closes",
 }
 
-# Daily closes kept for moving-average alerts (astor.core.price_alerts.MA_MAX)
-MA_CLOSES = 50
+# Daily closes kept for moving-average alerts (astor.core.price_alerts.MA_MAX):
+# one daily request either way, just a longer one -- about 325 days.
+MA_CLOSES = 200
 
 # Matches the YYYYMMDD embedded in every BarCache filename (see
 # BarCache._path: f"{symbol}_{session:%Y%m%d}_{bar_size}.json").
@@ -301,12 +302,13 @@ class ReplayDriver:
         out: dict[str, DailyLevels] = {}
 
         # Enough calendar days to cover adr_sessions trading days plus holidays,
-        # and the closes a 50-day moving average needs.
+        # and the closes a 200-day moving average needs.
         duration_days = max(15, int(max(adr_sessions, MA_CLOSES) * 1.6) + 5)
 
         async def one(sym: str, contract) -> None:
             cached = self.cache.load("levels", sym, self.session, "1day")
-            if cached and REQUIRED_LEVEL_KEYS <= set(cached):
+            # Kept fewer closes than now wanted (50, before ma200): refetched once
+            if cached and REQUIRED_LEVEL_KEYS <= set(cached) and cached.get("closes_kept", 0) >= MA_CLOSES:
                 out[sym] = DailyLevels(
                     sym,
                     date.fromisoformat(cached["session"]),
@@ -380,6 +382,7 @@ class ReplayDriver:
                     "adr_sessions": used,
                     "adv": adv,
                     "closes": list(closes),
+                    "closes_kept": MA_CLOSES,
                 },
             )
 

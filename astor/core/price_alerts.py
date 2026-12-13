@@ -3,7 +3,7 @@ with no IBKR in it, so every rule here is testable on hand-built input.
 
     alert SYM > PRICE | < PRICE     a 1-min close past a price
     alert SYM > avwap | < avwap     ... past today's AVWAP
-    alert SYM > ma50 | < ma50       ... past the N-day moving average (50ma too)
+    alert SYM > ma50 | < ma20       ... past an N-day moving average, ma2 to ma200 (50ma too)
     alert SYM g2r | r2g             green to red / red to green on the day
 
 Each fires on the close that crosses: a close on the condition's side after
@@ -25,11 +25,11 @@ from astor.core.indicators import SessionIndicators
 from astor.core.order_entry import CommandError, round_to_tick
 from astor.core.types import DailyLevels
 
-# Daily closes kept per symbol for the moving average: enough for an MA50.
-MA_MAX = 50
+# The longest moving average: replay's MA_CLOSES keeps the daily closes for it.
+MA_MAX = 200
 
 ALERT_USAGE = (
-    "alert SYM > PRICE|avwap|ma50, alert SYM < PRICE|avwap|ma50, alert SYM g2r|r2g"
+    "alert SYM > PRICE|avwap|maN, alert SYM < PRICE|avwap|maN (ma2 to ma200), alert SYM g2r|r2g"
     "  e.g. 'alert NVDA > 150', 'alert QCOM < avwap', 'alert NVDA r2g'"
 )
 
@@ -73,7 +73,7 @@ def parse_alert(rest: str) -> AlertSpec:
         try:
             n = int(what[2:] if what.startswith("ma") else what[:-2])
         except ValueError:
-            raise CommandError(f"'{tokens[2]}' isn't a moving average (ma20, ma50)") from None
+            raise CommandError(f"'{tokens[2]}' isn't a moving average (ma10, ma20, ma50, ma200)") from None
         if not 2 <= n <= MA_MAX:
             raise CommandError(f"moving averages go from ma2 to ma{MA_MAX}")
         return AlertSpec(symbol, "ma", op, ma=n)
