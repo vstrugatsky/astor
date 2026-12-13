@@ -219,16 +219,17 @@ def test_bias_parsing() -> None:
 
 
 def test_bias_avwap_cross() -> None:
-    """ADR 3.00, so the cross is 0.15 past AVWAP; back below AVWAP re-arms."""
+    """ADR 3.00, so the cross is 0.15 past AVWAP, and so is the re-arm the
+    other way: chop inside the band is one alert."""
     from types import SimpleNamespace as NS
 
     from astor.core.price_alerts import BiasWatch
 
     w = BiasWatch(parse_alert("XYZ l"))
-    closes = [99.9, 100.1, 100.2, 100.05, 100.3, 99.95, 100.16]
+    closes = [99.8, 100.1, 100.2, 100.05, 100.3, 99.9, 100.2, 99.8, 100.16]
     got = _run(w, _bars(*[(c, c, c) for c in closes]), NS(avwap=100.0))
-    check("crossed, held, re-armed, crossed", [("avwap" in g) for g in got],
-          [False, False, True, False, False, False, True])
+    check("crossed; 0.10 below isn't a re-arm; 0.20 below is", [("avwap" in g) for g in got],
+          [False, False, True, False, False, False, False, False, True])
     w = BiasWatch(parse_alert("XYZ s"))
     got = _run(w, _bars(*[(c, c, c) for c in (100.2, 99.9, 99.8)]), NS(avwap=100.0))
     check("short: down through", [("avwap" in g) for g in got], [False, False, True])
@@ -238,10 +239,10 @@ def test_bias_red_to_green_past_a_twentieth_of_adr() -> None:
     from astor.core.price_alerts import BiasWatch
 
     w = BiasWatch(parse_alert("XYZ l"))
-    closes = [99.5, 100.1, 100.2, 100.05, 100.3, 99.9, 100.16]
+    closes = [99.5, 100.1, 100.2, 100.05, 100.3, 99.9, 100.2, 99.8, 100.16]
     got = _run(w, _bars(*[(c, c, c) for c in closes]))
-    check("0.15 past the prior close, from red; again only after red", [("r2g" in g) for g in got],
-          [False, False, True, False, False, False, True])
+    check("0.15 past the prior close; again only after 0.15 red", [("r2g" in g) for g in got],
+          [False, False, True, False, False, False, False, False, True])
     w = BiasWatch(parse_alert("XYZ s"))
     got = _run(w, _bars(*[(c, c, c) for c in (100.5, 99.9, 99.8)]))
     check("short: g2r", got, [[], [], ["g2r"]])
@@ -345,12 +346,12 @@ def test_nothing_before_934_but_nothing_lost() -> None:
                 for i, c in enumerate(closes)]
 
     # long bias, AVWAP 100, ADR 3: the cross is past 100.15
-    held = bars(99.9, 100.3, 100.4, 100.3, 100.5)          # 9:30..9:34
+    held = bars(99.8, 100.3, 100.4, 100.3, 100.5)          # 9:30..9:34
     book = PriceAlertBook()
     book.set_bias(parse_alert("XYZ l"))
     got = [[n for _, n, _ in book.on_bar(b, _levels(), NS(avwap=100.0))] for b in held]
     check("held from 9:31, fires at 9:34", got, [[], [], [], [], ["avwap", "r2g"]])
-    faded = bars(99.9, 100.3, 100.4, 99.95, 100.05)
+    faded = bars(99.8, 100.3, 100.4, 99.95, 100.05)
     book = PriceAlertBook()
     book.set_bias(parse_alert("XYZ l"))
     got = [[n for _, n, _ in book.on_bar(b, _levels(), NS(avwap=100.0))] for b in faded]

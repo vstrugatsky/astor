@@ -22,12 +22,13 @@ A bias -- the way the trader means to trade the name -- alerts when price
 starts going that way, on three signals, each in ADR(14) dollars. For a
 long (a short mirrors it):
 
-    avwap     a close more than 0.05 ADR above AVWAP, from below AVWAP --
-              AVT's crossing threshold, without its volume. Re-arms on a
-              close back below AVWAP, so chop around the line is one alert.
-    r2g       a close more than 0.05 ADR above the prior close, from red --
-              the AVWAP threshold.
-              Re-arms on a red close.
+    avwap     a close more than 0.05 ADR above AVWAP -- AVT's crossing
+              threshold, without its volume. Re-arms on a close more than
+              0.05 ADR below AVWAP: a band either side of the line, so
+              chop inside it is one alert (CRTO crossed 10 times on
+              2026-12-09 when any close below re-armed it).
+    r2g       a close more than 0.05 ADR above the prior close; re-arms on
+              a close more than 0.05 ADR below it.
     reversal  a drop of 0.4 ADR, highest high to lowest low after it, then
               a close 0.2 ADR off that low on a later bar. The next needs a
               fresh drop from a high made after it.
@@ -259,8 +260,9 @@ class BiasWatch:
     """A bias on one symbol and the state of its three signals."""
 
     spec: AlertSpec
-    # Armed: the price was last on the far side -- below AVWAP, or red,
-    # for a long -- so the next crossing counts.
+    # Armed: the price was last past the band on the far side -- 0.05 ADR
+    # below AVWAP, or below the prior close, for a long -- so the next
+    # crossing counts.
     avwap_armed: bool = False
     day_armed: bool = False
     # The reversal's leg: the extreme the move against the bias started
@@ -283,10 +285,11 @@ class BiasWatch:
         already armed, and the day's leg so far -- a drop from the high
         before the low counts for a long set after it."""
         avwap = ind.avwap if ind is not None else None
+        adr = levels.adr if levels is not None else 0.0
         if close is not None and avwap is not None:
-            self.avwap_armed = self._past(close, avwap) < 0
+            self.avwap_armed = self._past(close, avwap) < -BIAS_AVWAP_ADR * adr
         if close is not None and levels is not None and levels.prev_close:
-            self.day_armed = self._past(close, levels.prev_close) < 0
+            self.day_armed = self._past(close, levels.prev_close) < -BIAS_DAY_ADR * adr
         if ind is None or ind.session_high is None or ind.session_low is None:
             return
         hi, lo = (ind.session_high, ind.session_low)
@@ -309,7 +312,7 @@ class BiasWatch:
 
         avwap = ind.avwap if ind is not None else None
         if avwap is not None:
-            if self._past(close, avwap) < 0:
+            if self._past(close, avwap) < -BIAS_AVWAP_ADR * adr:
                 self.avwap_armed = True
             elif self.avwap_armed and self._past(close, avwap) > BIAS_AVWAP_ADR * adr and not quiet:
                 self.avwap_armed = False
@@ -317,7 +320,7 @@ class BiasWatch:
 
         pc = levels.prev_close
         if pc:
-            if self._past(close, pc) < 0:
+            if self._past(close, pc) < -BIAS_DAY_ADR * adr:
                 self.day_armed = True
             elif self.day_armed and self._past(close, pc) > BIAS_DAY_ADR * adr and not quiet:
                 self.day_armed = False
