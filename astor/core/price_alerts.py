@@ -32,6 +32,10 @@ long (a short mirrors it):
               a close 0.2 ADR off that low on a later bar. The next needs a
               fresh drop from a high made after it.
 
+Nothing fires on a bar before 9:34, AVT's earliest touch: the opening
+minutes whipsaw. A crossing then isn't lost -- it fires on the first bar
+from 9:34 if it still holds.
+
 Regular-hours bars only, which are all live is sent. A price or MA alert
 set beside a bias ('AAPL s, < 345') is its own alert, whatever the bias:
 the bias doesn't gate it. Alerts only -- no entry, stop or size yet.
@@ -40,6 +44,7 @@ the bias doesn't gate it. Alerts only -- no entry, stop or size yet.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import time
 
 from astor.core.indicators import SessionIndicators
 from astor.core.order_entry import CommandError, round_to_tick
@@ -59,6 +64,8 @@ BIAS_DAY_ADR = 0.05     # past the prior close, as BIAS_AVWAP_ADR
 REVERSAL_LEG_ADR = 0.4  # the move against the bias
 REVERSAL_BACK_ADR = 0.2  # and back
 _BIAS_WORDS = {"l": ">", "long": ">", "s": "<", "short": "<"}
+# No alert on a bar starting before this; see the module docstring
+ALERTS_FROM = time(9, 34)
 
 
 @dataclass(frozen=True)
@@ -202,14 +209,17 @@ class PriceAlertBook:
         watch = self.biases.get(bar.symbol)
         if watch is None:
             return []
-        return [(watch, name, what) for name, what in watch.on_bar(bar, levels, indicators)]
+        quiet = bar.start.time() < ALERTS_FROM
+        return [(watch, name, what) for name, what in watch.on_bar(bar, levels, indicators, quiet)]
 
     def on_close(
         self, symbol: str, close: float, levels: DailyLevels | None,
-        indicators: SessionIndicators | None,
+        indicators: SessionIndicators | None, quiet: bool = False,
     ) -> list[tuple[PriceAlert, float]]:
         """One completed bar's close: the alerts it crossed, each with the
-        level it crossed."""
+        level it crossed. `quiet`, before ALERTS_FROM: a crossing waits --
+        the alert stays on the far side -- to fire on a later close that
+        still holds."""
         fired = []
         for a in self.alerts:
             if a.spec.symbol != symbol:
@@ -219,6 +229,8 @@ class PriceAlertBook:
             if now is None:
                 continue
             if now and a.last is False:
+                if quiet:
+                    continue
                 a.fired += 1
                 fired.append((a, ref))
             a.last = now
@@ -286,8 +298,11 @@ class BiasWatch:
             self.far = far
 
     def on_bar(self, bar: BarEvent, levels: DailyLevels | None,
-               ind: SessionIndicators | None) -> list[tuple[str, str]]:
-        """One completed bar: the signals it fired, each (name, what)."""
+               ind: SessionIndicators | None, quiet: bool = False) -> list[tuple[str, str]]:
+        """One completed bar: the signals it fired, each (name, what).
+        `quiet`: nothing fires, and nothing is used up -- the crossing
+        stays armed, the leg stays -- so a signal still holding on the
+        first bar that isn't quiet fires then."""
         if levels is None or not levels.adr:
             return []
         adr, close, out = levels.adr, bar.close, []
@@ -296,7 +311,7 @@ class BiasWatch:
         if avwap is not None:
             if self._past(close, avwap) < 0:
                 self.avwap_armed = True
-            elif self.avwap_armed and self._past(close, avwap) > BIAS_AVWAP_ADR * adr:
+            elif self.avwap_armed and self._past(close, avwap) > BIAS_AVWAP_ADR * adr and not quiet:
                 self.avwap_armed = False
                 out.append(("avwap", f"crossed AVWAP {avwap:.2f}"))
 
@@ -304,7 +319,7 @@ class BiasWatch:
         if pc:
             if self._past(close, pc) < 0:
                 self.day_armed = True
-            elif self.day_armed and self._past(close, pc) > BIAS_DAY_ADR * adr:
+            elif self.day_armed and self._past(close, pc) > BIAS_DAY_ADR * adr and not quiet:
                 self.day_armed = False
                 out.append(("r2g" if self.long else "g2r",
                             f"{'red to green' if self.long else 'green to red'} past {pc:.2f}"))
@@ -320,7 +335,7 @@ class BiasWatch:
             self.far = far_px
         leg = self._past(self.start, self.far)
         back = self._past(close, self.far)
-        if not on_this_bar and leg >= REVERSAL_LEG_ADR * adr and back >= REVERSAL_BACK_ADR * adr:
+        if not quiet and not on_this_bar and leg >= REVERSAL_LEG_ADR * adr and back >= REVERSAL_BACK_ADR * adr:
             out.append(("reversal", f"reversal: {leg / adr:.2f}x ADR {'down' if self.long else 'up'} "
                                     f"from {self.start:.2f} to {self.far:.2f}, back {back / adr:.2f}x"))
             self.start, self.far = start_px, None   # the next needs a fresh leg

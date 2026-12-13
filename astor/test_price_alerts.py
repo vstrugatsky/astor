@@ -5,7 +5,7 @@ uv run python -m astor.test_price_alerts
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, time
 
 from astor.core.order_entry import CommandError
 from astor.core.price_alerts import (
@@ -328,6 +328,38 @@ def test_bias_through_the_driver() -> None:
     check("shown", shown[0].endswith("BIAS ALERT XYZ long: crossed AVWAP 100.00, close 100.20"), True)
     check("listed", [plain(x) for x in d.price_alert_lines()], ["  XYZ    long bias  avwap 1x, r2g 1x"])
     check("unalert takes it", plain(d.remove_price_alerts("XYZ")), "removed: XYZ long bias")
+
+
+def test_nothing_before_934_but_nothing_lost() -> None:
+    """A crossing at 9:31 waits; it fires at 9:34 if it still holds."""
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace as NS
+    from zoneinfo import ZoneInfo
+
+    from astor.core.types import BarEvent
+
+    t0 = datetime(2026, 12, 14, 9, 30, tzinfo=ZoneInfo("America/New_York"))
+
+    def bars(*closes):
+        return [BarEvent("XYZ", t0 + timedelta(minutes=i), t0 + timedelta(minutes=i + 1), c, c, c, c, 1e3)
+                for i, c in enumerate(closes)]
+
+    # long bias, AVWAP 100, ADR 3: the cross is past 100.15
+    held = bars(99.9, 100.3, 100.4, 100.3, 100.5)          # 9:30..9:34
+    book = PriceAlertBook()
+    book.set_bias(parse_alert("XYZ l"))
+    got = [[n for _, n, _ in book.on_bar(b, _levels(), NS(avwap=100.0))] for b in held]
+    check("held from 9:31, fires at 9:34", got, [[], [], [], [], ["avwap", "r2g"]])
+    faded = bars(99.9, 100.3, 100.4, 99.95, 100.05)
+    book = PriceAlertBook()
+    book.set_bias(parse_alert("XYZ l"))
+    got = [[n for _, n, _ in book.on_bar(b, _levels(), NS(avwap=100.0))] for b in faded]
+    check("faded by 9:34: nothing", got, [[], [], [], [], []])
+
+    book = PriceAlertBook()
+    book.add(parse_alert("XYZ > 100"), start=False)
+    got = [len(book.on_close("XYZ", b.close, None, None, quiet=b.start.time() < time(9, 34))) for b in held]
+    check("a price alert waits the same way", got, [0, 0, 0, 0, 1])
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

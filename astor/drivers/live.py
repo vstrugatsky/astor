@@ -50,7 +50,13 @@ from astor.core.order_entry import (
     target_problems,
     tranche_sizes,
 )
-from astor.core.price_alerts import AlertSpec, PriceAlertBook, reference, side
+from astor.core.price_alerts import (
+    ALERTS_FROM,
+    AlertSpec,
+    PriceAlertBook,
+    reference,
+    side,
+)
 from astor.core.scanner import Scanner
 from astor.core.setups import pace_label
 from astor.core.store import TriggerStore
@@ -944,7 +950,8 @@ class LiveDriver:
             return
         sym = bar.symbol
         for alert, ref in self.price_alerts.on_close(
-            sym, bar.close, scanner.levels.get(sym), scanner.indicators.get(sym)
+            sym, bar.close, scanner.levels.get(sym), scanner.indicators.get(sym),
+            quiet=bar.start.time() < ALERTS_FROM,
         ):
             store.record_alert(
                 run_id, "price_alert", sym, "", bar.start, bar.close, datetime.now(ET),
