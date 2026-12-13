@@ -1443,8 +1443,8 @@ async def _live_console(
         elif cmd in ("mute", "unmute"):
             driver.muted = cmd == "mute"
             print(
-                "  Setup and price alerts muted: still shown, no bell. track/trail/orders still ring."
-                if driver.muted else "  Setup and price alerts unmuted."
+                "  Setup, price and bias alerts muted: still shown, no bell. track/trail/orders still ring."
+                if driver.muted else "  Setup, price and bias alerts unmuted."
             )
         elif cmd in ("pause", "resume"):
             words = rest.split(maxsplit=1)
@@ -1471,7 +1471,7 @@ async def _live_console(
         elif cmd in ("list", "status", "tickers"):
             tracked = driver.status()
             total = len(tracked["live"]) + len(tracked["pending"])
-            print(f"Tracking {total}/{cap or '∞'}" + ("  (setup and price alerts muted)" if driver.muted else ""))
+            print(f"Tracking {total}/{cap or '∞'}" + ("  (setup, price and bias alerts muted)" if driver.muted else ""))
             if tracked["live"]:
                 print(f"  live    ({len(tracked['live'])}): {', '.join(tracked['live'])}")
             if driver.paused:

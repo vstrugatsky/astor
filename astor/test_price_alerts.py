@@ -377,6 +377,31 @@ def test_a_level_arms_from_005_adr_away_and_fires_right_at_it() -> None:
     check("past it: armed", side(parse_alert("XYZ < 100"), 100.2, 100.0, 0.15), False)
 
 
+def test_mute_silences_bias_alerts() -> None:
+    from types import SimpleNamespace as NS
+
+    import astor.drivers.live as live
+    from astor.drivers.live import LiveDriver
+
+    d = LiveDriver.__new__(LiveDriver)
+    d.price_alerts, d._subs, d._pending = PriceAlertBook(), {"XYZ": None}, set()
+    d.price_alerts.set_bias(parse_alert("XYZ l"))[0].avwap_armed = True
+    scanner = NS(levels={"XYZ": _levels()}, indicators={"XYZ": NS(avwap=100.0)})
+    store = NS(record_alert=lambda *a, **k: None, commit=lambda: None)
+    bells = []
+    keep = live._print_alert
+    live._print_alert = lambda text, bell=True: bells.append(("BIAS" in text, bell))
+    try:
+        d.muted = True
+        d._on_price_alerts(scanner, _bars((100.2, 100.2, 100.2))[0], "run", store)
+        d.muted = False
+        d.price_alerts.biases["XYZ"].avwap_armed = True
+        d._on_price_alerts(scanner, _bars((100.3, 100.3, 100.3))[0], "run", store)
+    finally:
+        live._print_alert = keep
+    check("shown both times, the bell only unmuted", bells, [(True, False), (True, True)])
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 

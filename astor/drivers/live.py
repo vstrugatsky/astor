@@ -288,7 +288,7 @@ def _format_metrics(t: Trigger) -> str:
 def _print_alert(text: str, bell: bool = True) -> None:
     """Bell + explicit black, not just a plain print -- an alert scrolling by
     silently in a wall of other output is exactly what this is for. Only
-    setup and price alerts ever go without the bell (`mute`)."""
+    setup, price and bias alerts ever go without the bell (`mute`)."""
     console_io.emit(f"{_BELL if bell else ''}{_ANSI_BLACK}{text}{_ANSI_RESET}")
 
 
@@ -872,7 +872,7 @@ class LiveDriver:
         # What IBKR can lend, for shorts -- see start_background
         self.shortable = ShortableList()
         self._background: set[asyncio.Task] = set()
-        # `mute`: setup and price alerts print without the bell. track, trail and
+        # `mute`: setup, price and bias alerts print without the bell. track, trail and
         # order notices always ring -- they are about money already in.
         self.muted = False
         # `pause SETUP SYM,...`: (setup, symbol) pairs whose alerts and
