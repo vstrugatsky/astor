@@ -34,6 +34,7 @@ from ib_async import (
 
 from astor.core.commissions import shares_for_risk, trade_risk
 from astor.core.exit_plan import ExitPlan, allocate
+from astor.core.indicators import compute_rvol
 from astor.core.order_entry import (
     ACCOUNT_SUFFIX,
     ADAPTIVE,
@@ -952,35 +953,42 @@ class LiveDriver:
         if bar.volume <= 0:  # IBKR's padding: nothing traded, as the scanner drops it
             return
         sym = bar.symbol
+        # One kind for both: a plain alert's '>' is a long, '<' a short, as
+        # a bias is -- (direction, signal, what, extras)
+        hits = []
         for alert, ref in self.price_alerts.on_close(
             sym, bar.close, scanner.levels.get(sym), scanner.indicators.get(sym),
             quiet=bar.start.time() < ALERTS_FROM,
         ):
+            spec = alert.spec
+            what = spec.label() + ("" if spec.kind == "price" else f" ({ref:.2f})")
+            hits.append((
+                "long" if spec.op == ">" else "short", spec.label(), what,
+                {"level": round(ref, 4), "fired": alert.fired},
+            ))
+        for watch, signal, what in self.price_alerts.on_bar(
+            bar, scanner.levels.get(sym), scanner.indicators.get(sym)
+        ):
+            hits.append((
+                "long" if watch.long else "short", signal, what,
+                {"bias": True, "fired": watch.fired[signal]},
+            ))
+        if not hits:
+            return
+        # The day's RVOL so far: the higher, the more the alert matters
+        ind, curve = scanner.indicators.get(sym), scanner.curves.get(sym)
+        rvol = compute_rvol(ind.cum_volume, bar.start, curve) if ind is not None and curve is not None else None
+        for direction, signal, what, extras in hits:
             store.record_alert(
-                run_id, "price_alert", sym, "", bar.start, bar.close, datetime.now(ET),
-                {"condition": alert.spec.label(), "level": round(ref, 4), "fired": alert.fired},
+                run_id, "price_alert", sym, direction, bar.start, bar.close, datetime.now(ET),
+                {"signal": signal, "what": what, "rvol": rvol, **extras},
                 bar_end=bar.end,
             )
             store.commit()
             _print_alert(
                 f"[{bar.start:%H:%M:%S} ET] {_accent('PRICE ALERT', _ANSI_PURPLE)} {_bold(sym)} "
-                f"{alert.spec.label()}: close {_bold(f'{bar.close:.2f}')}"
-                + ("" if alert.spec.kind == "price" else f" ({ref:.2f})"),
-                not self.muted,
-            )
-        for watch, signal, what in self.price_alerts.on_bar(
-            bar, scanner.levels.get(sym), scanner.indicators.get(sym)
-        ):
-            direction = "long" if watch.long else "short"
-            store.record_alert(
-                run_id, "bias_alert", sym, direction, bar.start, bar.close, datetime.now(ET),
-                {"signal": signal, "what": what, "fired": watch.fired[signal]},
-                bar_end=bar.end,
-            )
-            store.commit()
-            _print_alert(
-                f"[{bar.start:%H:%M:%S} ET] {_accent('BIAS ALERT', _ANSI_PURPLE)} {_bold(sym)} "
-                f"{direction}: {what}, close {_bold(f'{bar.close:.2f}')}",
+                f"{direction}: {what}, close {_bold(f'{bar.close:.2f}')}, "
+                f"rvol {_bold(f'{rvol:.2f}') if rvol is not None else 'n/a'}",
                 not self.muted,
             )
 

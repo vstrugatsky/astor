@@ -53,7 +53,7 @@ CREATE INDEX IF NOT EXISTS idx_triggers_symbol ON triggers(symbol, bar_start);
 CREATE TABLE IF NOT EXISTS alerts (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id        TEXT NOT NULL REFERENCES runs(run_id),
-    kind          TEXT NOT NULL,        -- 'capitulation' | 'avwap_touch' | 'breakeven' | 'sell' | 'trail_breakeven' | 'trail_exit'
+    kind          TEXT NOT NULL,        -- 'capitulation' | 'avwap_touch' | 'breakeven' | 'sell' | 'trail_breakeven' | 'trail_exit' | 'price_alert'
     symbol        TEXT NOT NULL,
     direction     TEXT NOT NULL,
     bar_start     TEXT NOT NULL,
@@ -353,6 +353,15 @@ SELECT
     json_extract(a.extras_json, '$.rr')                  AS rr,
     json_extract(a.extras_json, '$.stop')                AS stop_price,
     json_extract(a.extras_json, '$.max_loss_dollars')    AS max_loss_dollars,
+    -- Price-alert-only fields (kind 'price_alert'): the trader's own alerts
+    -- and biases. signal is the condition ('< 345.00', '> ma50', 'g2r') or
+    -- the bias's signal ('avwap', 'r2g', 'g2r', 'reversal'); bias is 1 for
+    -- a bias's; level is the price a plain alert crossed. rvol, above, is
+    -- the day's RVOL at the alert.
+    json_extract(a.extras_json, '$.signal')              AS signal,
+    json_extract(a.extras_json, '$.what')                AS what,
+    json_extract(a.extras_json, '$.bias')                AS bias,
+    json_extract(a.extras_json, '$.level')               AS level,
     -- Track-alert-only fields (breakeven/sell)
     json_extract(a.extras_json, '$.entry')               AS entry,
     json_extract(a.extras_json, '$.stop')                AS stop,
@@ -409,6 +418,20 @@ class TriggerStore:
             )
         if "notes" not in columns:
             self.conn.execute("ALTER TABLE triggers ADD COLUMN notes TEXT")
+        # 2026-12-14: bias alerts became price alerts, and a plain alert's
+        # '>' a long, '<' a short; rows from before, brought into line.
+        self.conn.execute(
+            "UPDATE alerts SET kind = 'price_alert',"
+            " extras_json = json_set(extras_json, '$.bias', json('true'))"
+            " WHERE kind = 'bias_alert'"
+        )
+        self.conn.execute(
+            "UPDATE alerts SET"
+            " direction = CASE WHEN json_extract(extras_json, '$.condition') LIKE '>%'"
+            "   OR json_extract(extras_json, '$.condition') = 'r2g' THEN 'long' ELSE 'short' END,"
+            " extras_json = json_set(extras_json, '$.signal', json_extract(extras_json, '$.condition'))"
+            " WHERE kind = 'price_alert' AND direction = ''"
+        )
 
     def start_run(self, run_id: str, mode: str, params: dict) -> None:
         self.conn.execute(

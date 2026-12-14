@@ -168,7 +168,7 @@ def test_mute_silences_price_alerts() -> None:
     d = LiveDriver.__new__(LiveDriver)
     d.price_alerts, d._subs, d._pending = PriceAlertBook(), {"XYZ": None}, set()
     d.price_alerts.add(parse_alert("XYZ > 150"), False)
-    scanner = NS(levels={"XYZ": _levels()}, indicators={})
+    scanner = NS(levels={"XYZ": _levels()}, indicators={}, curves={})
     store = NS(record_alert=lambda *a, **k: None, commit=lambda: None)
     ET = ZoneInfo("America/New_York")
     bells = []
@@ -184,6 +184,37 @@ def test_mute_silences_price_alerts() -> None:
         live._print_alert = shown
     check("shown both times, the bell only unmuted", bells, [False, True])
 
+
+
+def test_plain_alert_recorded_long_or_short() -> None:
+    """One kind with a bias's: '<' a short, '>' a long, the condition as
+    the signal; no curve, no RVOL."""
+    import re
+    from types import SimpleNamespace as NS
+
+    import astor.drivers.live as live
+    from astor.drivers.live import LiveDriver
+
+    d = LiveDriver.__new__(LiveDriver)
+    d.price_alerts, d._subs, d._pending, d.muted = PriceAlertBook(), {"XYZ": None}, set(), False
+    d.price_alerts.add(parse_alert("XYZ < 99"), False)
+    d.price_alerts.add(parse_alert("XYZ < avwap"), False)
+    scanner = NS(levels={"XYZ": _levels()}, curves={}, indicators={"XYZ": NS(avwap=99.5, cum_volume=1000.0)})
+    recorded, shown = [], []
+    store = NS(record_alert=lambda *a, **k: recorded.append((a[1], a[3], a[7]["signal"], a[7]["level"], a[7]["rvol"])),
+               commit=lambda: None)
+    keep = live._print_alert
+    live._print_alert = lambda text, bell=True: shown.append(re.sub(r"\x1b\[[0-9;]*m", "", text))
+    try:
+        d._on_price_alerts(scanner, _bars((99.0, 98.8, 98.9))[0], "run", store)
+    finally:
+        live._print_alert = keep
+    check("recorded short", recorded,
+          [("price_alert", "short", "< 99.00", 99.0, None), ("price_alert", "short", "< avwap", 99.5, None)])
+    check("shown", [x.split("] ")[1] for x in shown], [
+        "PRICE ALERT XYZ short: < 99.00, close 98.90, rvol n/a",
+        "PRICE ALERT XYZ short: < avwap (99.50), close 98.90, rvol n/a",
+    ])
 
 def _bars(*hlc):
     from datetime import datetime, timedelta
@@ -305,8 +336,10 @@ def test_bias_through_the_driver() -> None:
 
     d = LiveDriver.__new__(LiveDriver)
     d.price_alerts, d._subs, d._pending, d.muted = PriceAlertBook(), {"XYZ": None}, set(), False
-    scanner = NS(levels={"XYZ": _levels()}, indicators={"XYZ": NS(
-        last_close=99.5, avwap=100.0, session_high=None, session_low=None)})
+    # Half the usual volume by 10:00: RVOL 0.5
+    curve = NS(avg_cum_volume_at=lambda t: 4000.0)
+    scanner = NS(levels={"XYZ": _levels()}, curves={"XYZ": curve}, indicators={"XYZ": NS(
+        last_close=99.5, avwap=100.0, session_high=None, session_low=None, cum_volume=2000.0)})
 
     def plain(t):
         return re.sub(r"\x1b\[[0-9;]*m", "", t)
@@ -316,7 +349,8 @@ def test_bias_through_the_driver() -> None:
     out = plain(d.add_price_alert(scanner, parse_alert("XYZ l")))
     check("flipped", out.startswith("bias set: XYZ long bias (was short bias)"), True)
     recorded, shown = [], []
-    store = NS(record_alert=lambda *a, **k: recorded.append((a[1], a[3], a[7]["signal"])), commit=lambda: None)
+    store = NS(record_alert=lambda *a, **k: recorded.append((a[1], a[3], a[7]["signal"], a[7]["rvol"])),
+               commit=lambda: None)
     keep = live._print_alert
     live._print_alert = lambda text, bell=True: shown.append(plain(text))
     try:
@@ -325,8 +359,8 @@ def test_bias_through_the_driver() -> None:
     finally:
         live._print_alert = keep
     check("recorded: both crossed on the one bar", recorded,
-          [("bias_alert", "long", "avwap"), ("bias_alert", "long", "r2g")])
-    check("shown", shown[0].endswith("BIAS ALERT XYZ long: crossed AVWAP 100.00, close 100.20"), True)
+          [("price_alert", "long", "avwap", 0.5), ("price_alert", "long", "r2g", 0.5)])
+    check("shown", shown[0].endswith("PRICE ALERT XYZ long: crossed AVWAP 100.00, close 100.20, rvol 0.50"), True)
     check("listed", [plain(x) for x in d.price_alert_lines()], ["  XYZ    long bias  avwap 1x, r2g 1x"])
     check("unalert takes it", plain(d.remove_price_alerts("XYZ")), "removed: XYZ long bias")
 
@@ -386,11 +420,11 @@ def test_mute_silences_bias_alerts() -> None:
     d = LiveDriver.__new__(LiveDriver)
     d.price_alerts, d._subs, d._pending = PriceAlertBook(), {"XYZ": None}, set()
     d.price_alerts.set_bias(parse_alert("XYZ l"))[0].avwap_armed = True
-    scanner = NS(levels={"XYZ": _levels()}, indicators={"XYZ": NS(avwap=100.0)})
+    scanner = NS(levels={"XYZ": _levels()}, indicators={"XYZ": NS(avwap=100.0)}, curves={})
     store = NS(record_alert=lambda *a, **k: None, commit=lambda: None)
     bells = []
     keep = live._print_alert
-    live._print_alert = lambda text, bell=True: bells.append(("BIAS" in text, bell))
+    live._print_alert = lambda text, bell=True: bells.append(("crossed AVWAP" in text, bell))
     try:
         d.muted = True
         d._on_price_alerts(scanner, _bars((100.2, 100.2, 100.2))[0], "run", store)
