@@ -17,6 +17,8 @@ from astor.core.price_alerts import (
 )
 from astor.core.types import DailyLevels
 
+# A day's volume so far past the thin-name floors
+_TRADED = {"cum_volume": 100_000.0, "cum_vol_price": 10_000_000.0}
 
 def check(label: str, got, want) -> None:
     assert got == want, f"{label}: expected {want}, got {got}"
@@ -35,8 +37,8 @@ def _levels(prev_close: float = 100.0, closes: tuple[float, ...] = ()) -> DailyL
 
 
 class _Ind:
-    def __init__(self, avwap):
-        self.avwap = avwap
+    def __init__(self, avwap, cum_volume=100_000.0, cum_vol_price=10_000_000.0):
+        self.avwap, self.cum_volume, self.cum_vol_price = avwap, cum_volume, cum_vol_price
 
 
 def test_parse() -> None:
@@ -130,7 +132,7 @@ def test_live_sets_from_the_last_close() -> None:
     d = LiveDriver.__new__(LiveDriver)
     d.price_alerts, d._subs, d._pending = PriceAlertBook(), {"XYZ": None}, {"PRE"}
     scanner = NS(levels={"XYZ": _levels(), "PRE": _levels(prev_close=148.0)},
-                 indicators={"XYZ": NS(last_close=151.0, avwap=150.0)})
+                 indicators={"XYZ": NS(last_close=151.0, avwap=150.0, **_TRADED)})
 
     def plain(t):
         return re.sub(r"\x1b\[[0-9;]*m", "", t)
@@ -199,7 +201,7 @@ def test_plain_alert_recorded_long_or_short() -> None:
     d.price_alerts, d._subs, d._pending, d.muted = PriceAlertBook(), {"XYZ": None}, set(), False
     d.price_alerts.add(parse_alert("XYZ < 99"), False)
     d.price_alerts.add(parse_alert("XYZ < avwap"), False)
-    scanner = NS(levels={"XYZ": _levels()}, curves={}, indicators={"XYZ": NS(avwap=99.5, cum_volume=1000.0)})
+    scanner = NS(levels={"XYZ": _levels()}, curves={}, indicators={"XYZ": NS(avwap=99.5, **_TRADED)})
     recorded, shown = [], []
     store = NS(record_alert=lambda *a, **k: recorded.append((a[1], a[3], a[7]["signal"], a[7]["level"], a[7]["rvol"])),
                commit=lambda: None)
@@ -337,9 +339,9 @@ def test_bias_through_the_driver() -> None:
     d = LiveDriver.__new__(LiveDriver)
     d.price_alerts, d._subs, d._pending, d.muted = PriceAlertBook(), {"XYZ": None}, set(), False
     # Half the usual volume by 10:00: RVOL 0.5
-    curve = NS(avg_cum_volume_at=lambda t: 4000.0)
+    curve = NS(avg_cum_volume_at=lambda t: 2 * _TRADED["cum_volume"])
     scanner = NS(levels={"XYZ": _levels()}, curves={"XYZ": curve}, indicators={"XYZ": NS(
-        last_close=99.5, avwap=100.0, session_high=None, session_low=None, cum_volume=2000.0)})
+        last_close=99.5, avwap=100.0, session_high=None, session_low=None, **_TRADED)})
 
     def plain(t):
         return re.sub(r"\x1b\[[0-9;]*m", "", t)
@@ -383,12 +385,12 @@ def test_nothing_before_934_but_nothing_lost() -> None:
     held = bars(99.8, 100.3, 100.4, 100.3, 100.5)          # 9:30..9:34
     book = PriceAlertBook()
     book.set_bias(parse_alert("XYZ l"))
-    got = [[n for _, n, _ in book.on_bar(b, _levels(), NS(avwap=100.0))] for b in held]
+    got = [[n for _, n, _ in book.on_bar(b, _levels(), NS(avwap=100.0, **_TRADED))] for b in held]
     check("held from 9:31, fires at 9:34", got, [[], [], [], [], ["avwap", "r2g"]])
     faded = bars(99.8, 100.3, 100.4, 99.95, 100.05)
     book = PriceAlertBook()
     book.set_bias(parse_alert("XYZ l"))
-    got = [[n for _, n, _ in book.on_bar(b, _levels(), NS(avwap=100.0))] for b in faded]
+    got = [[n for _, n, _ in book.on_bar(b, _levels(), NS(avwap=100.0, **_TRADED))] for b in faded]
     check("faded by 9:34: nothing", got, [[], [], [], [], []])
 
     book = PriceAlertBook()
@@ -420,7 +422,7 @@ def test_mute_silences_bias_alerts() -> None:
     d = LiveDriver.__new__(LiveDriver)
     d.price_alerts, d._subs, d._pending = PriceAlertBook(), {"XYZ": None}, set()
     d.price_alerts.set_bias(parse_alert("XYZ l"))[0].avwap_armed = True
-    scanner = NS(levels={"XYZ": _levels()}, indicators={"XYZ": NS(avwap=100.0)}, curves={})
+    scanner = NS(levels={"XYZ": _levels()}, indicators={"XYZ": NS(avwap=100.0, **_TRADED)}, curves={})
     store = NS(record_alert=lambda *a, **k: None, commit=lambda: None)
     bells = []
     keep = live._print_alert
@@ -435,6 +437,31 @@ def test_mute_silences_bias_alerts() -> None:
         live._print_alert = keep
     check("shown both times, the bell only unmuted", bells, [(True, False), (True, True)])
 
+
+
+def test_thin_names_stay_quiet() -> None:
+    """Under 50,000 shares or $5m so far: the crossing is used up unfired,
+    so the name coming alive later fires no backlog."""
+    from types import SimpleNamespace as NS
+
+    from astor.core.price_alerts import thin
+
+    check("floors", [thin(_Ind(1.0, 49_999.0, 9e6)), thin(_Ind(1.0, 60_000.0, 4.9e6)),
+                     thin(_Ind(1.0, 50_000.0, 5e6)), thin(None)], [True, True, False, False])
+    book = PriceAlertBook()
+    book.add(parse_alert("XYZ > 100"), False)
+    lv = _levels()
+    check("thin: crossed, not fired", book.on_close("XYZ", 101.0, lv, _Ind(99.0, 40_000.0)), [])
+    check("traded now, still above: nothing held back", book.on_close("XYZ", 101.0, lv, _Ind(99.0)), [])
+    check("not counted", book.alerts[0].fired, 0)
+    book.on_close("XYZ", 99.0, lv, _Ind(99.0))
+    check("re-armed as usual", len(book.on_close("XYZ", 101.0, lv, _Ind(99.0))), 1)
+
+    w = book.set_bias(parse_alert("XYZ l"))[0]
+    w.avwap_armed = True
+    thin_ind = NS(avwap=100.0, cum_volume=100_000.0, cum_vol_price=1e6)
+    check("bias, thin: nothing", book.on_bar(_bars((100.2, 100.2, 100.2))[0], lv, thin_ind), [])
+    check("used up", (w.avwap_armed, w.fired), (False, {}))
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 

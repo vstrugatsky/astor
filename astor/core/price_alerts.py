@@ -40,6 +40,11 @@ Nothing fires on a bar before 9:34, AVT's earliest touch: the opening
 minutes whipsaw. A crossing then isn't lost -- it fires on the first bar
 from 9:34 if it still holds.
 
+Nothing fires on a thin name either: under 50,000 shares or $5m traded
+so far today, the trader's Deepvue liquidity floors. A crossing then is
+used up, not held -- the alert re-arms as usual -- so a name that comes
+alive doesn't fire a backlog all at once.
+
 Regular-hours bars only, which are all live is sent. A price or MA alert
 set beside a bias ('AAPL s, < 345') is its own alert, whatever the bias:
 the bias doesn't gate it. Alerts only -- no entry, stop or size yet.
@@ -72,6 +77,17 @@ _BIAS_WORDS = {"l": ">", "long": ">", "s": "<", "short": "<"}
 PRICE_BAND_ADR = 0.05
 # No alert on a bar starting before this; see the module docstring
 ALERTS_FROM = time(9, 34)
+# The day's volume so far a name needs before its alerts show
+MIN_SHARES = 50_000
+MIN_DOLLARS = 5_000_000
+
+
+def thin(indicators: SessionIndicators | None) -> bool:
+    """Under MIN_SHARES or MIN_DOLLARS traded today so far; not when
+    there's nothing to tell by."""
+    return indicators is not None and (
+        indicators.cum_volume < MIN_SHARES or indicators.cum_vol_price < MIN_DOLLARS
+    )
 
 
 @dataclass(frozen=True)
@@ -223,7 +239,8 @@ class PriceAlertBook:
         if watch is None:
             return []
         quiet = bar.start.time() < ALERTS_FROM
-        return [(watch, name, what) for name, what in watch.on_bar(bar, levels, indicators, quiet)]
+        fired = watch.on_bar(bar, levels, indicators, quiet, thin(indicators))
+        return [(watch, name, what) for name, what in fired]
 
     def on_close(
         self, symbol: str, close: float, levels: DailyLevels | None,
@@ -232,7 +249,8 @@ class PriceAlertBook:
         """One completed bar's close: the alerts it crossed, each with the
         level it crossed. `quiet`, before ALERTS_FROM: a crossing waits --
         the alert stays on the far side -- to fire on a later close that
-        still holds."""
+        still holds. On a thin name a crossing is used up unfired."""
+        silent = thin(indicators)
         fired = []
         for a in self.alerts:
             if a.spec.symbol != symbol:
@@ -241,7 +259,7 @@ class PriceAlertBook:
             now = side(a.spec, close, ref, band(levels))
             if now is None:
                 continue
-            if now and a.last is False:
+            if now and a.last is False and not silent:
                 if quiet:
                     continue
                 a.fired += 1
@@ -313,11 +331,13 @@ class BiasWatch:
             self.far = far
 
     def on_bar(self, bar: BarEvent, levels: DailyLevels | None,
-               ind: SessionIndicators | None, quiet: bool = False) -> list[tuple[str, str]]:
+               ind: SessionIndicators | None, quiet: bool = False,
+               silent: bool = False) -> list[tuple[str, str]]:
         """One completed bar: the signals it fired, each (name, what).
         `quiet`: nothing fires, and nothing is used up -- the crossing
         stays armed, the leg stays -- so a signal still holding on the
-        first bar that isn't quiet fires then."""
+        first bar that isn't quiet fires then. `silent`, a thin name: the
+        signals are used up as usual, and none shown."""
         if levels is None or not levels.adr:
             return []
         adr, close, out = levels.adr, bar.close, []
@@ -354,6 +374,8 @@ class BiasWatch:
             out.append(("reversal", f"reversal: {leg / adr:.2f}x ADR {'down' if self.long else 'up'} "
                                     f"from {self.start:.2f} to {self.far:.2f}, back {back / adr:.2f}x"))
             self.start, self.far = start_px, None   # the next needs a fresh leg
+        if silent:
+            return []
         for name, _ in out:
             self.fired[name] = self.fired.get(name, 0) + 1
         return out
