@@ -1870,6 +1870,29 @@ def test_avt_touch_alert_needs_the_same_day_quality_as_a_trigger() -> None:
     check("no alert when the day is too quiet to trade", alerts, [])
 
 
+
+def test_avt_drops_the_rvol_floor_for_a_bias_its_way() -> None:
+    """A bias declared the setup's way ('alert AVT l') waives RVOL for the
+    touch alert and the trigger; no bias, or the other way, keeps it."""
+    from types import SimpleNamespace as NS
+
+    def run(bias):
+        sc = _avt_scanner(AVWAPTouchLong)
+        # Ten times the average volume at every minute: RVOL far under any floor
+        sc.curves["AVT"] = VolumeCurve("AVT", sessions=10, cum_volume_by_minute={
+            (OPEN + timedelta(minutes=i)).timetz().replace(tzinfo=None): 1e9 for i in range(60)})
+        if bias:
+            sc.biases["AVT"] = NS(direction=bias)
+        alerts, triggers = [], []
+        for b in _avt_long_bars():
+            triggers.extend(sc.on_bar(b))
+            alerts.extend(sc.pop_alerts())
+        return len(alerts), len(triggers)
+
+    check("no bias: RVOL holds both back", run(None), (0, 0))
+    check("long bias: both", run("long"), (1, 1))
+    check("short bias: not AVT-L's", run("short"), (0, 0))
+
 def test_avt_target_is_measured_from_the_touch() -> None:
     """A pullback that only grazed the band was already most of the way
     back; asking it for a fixed distance past AVWAP gave up the entry. The

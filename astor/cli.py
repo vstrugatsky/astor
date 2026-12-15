@@ -1134,6 +1134,8 @@ async def cmd_live(args: argparse.Namespace) -> int:
     try:
         driver = LiveDriver(ib, Path(args.cache_dir), args.bar_size, args.dry_run_trail)
         driver.max_loss = args.max_loss
+        # One set of biases: the alerts' and AVT's RVOL waiver
+        scanner.biases = driver.price_alerts.biases
         driver.start_background()
         run_id = f"{driver.session:%Y%m%d}-live-{uuid.uuid4().hex[:8]}"
         logger.info("Live session target: %s (run_id=%s)", driver.session, run_id)

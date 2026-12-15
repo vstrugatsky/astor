@@ -305,6 +305,10 @@ class BiasWatch:
     def long(self) -> bool:
         return self.spec.op == ">"
 
+    @property
+    def direction(self) -> str:
+        return "long" if self.long else "short"
+
     def _past(self, a: float, b: float) -> float:
         """How far `a` is past `b` the bias's way."""
         return a - b if self.long else b - a

@@ -1795,6 +1795,10 @@ class _AVWAPTouchBase(Setup):
         self.require_deeper_touch = require_deeper_touch
         self.exit_depth_mult = exit_depth_mult
         self.max_loss_dollars = max_loss_dollars
+        # The trader declared a bias this way on the symbol ('alert SYM l'):
+        # the touch and the trigger go without the RVOL floor. The scanner
+        # sets it bar by bar.
+        self.waive_rvol = False
 
         # `_touch_bar` is the most recent bar to reach the band -- what the
         # staleness window counts from. `_pullback_bar` is the one that got
@@ -2072,8 +2076,7 @@ class _AVWAPTouchBase(Setup):
                     self.min_day_range_adr, self.min_day_range_pct,
                     self.min_day_range_pct_adr,
                 )
-                and rvol is not None
-                and rvol >= min_rvol
+                and (self.waive_rvol or (rvol is not None and rvol >= min_rvol))
             ):
                 stop = self._stop_from_avwap(avwap, yard)
                 # Sized at the price the trigger would fire, not at the
@@ -2228,7 +2231,7 @@ class _AVWAPTouchBase(Setup):
         ):
             candidate("FAIL range: the day has not moved enough to be worth joining")
             return None
-        if rvol is None or rvol < min_rvol:
+        if not self.waive_rvol and (rvol is None or rvol < min_rvol):
             candidate("FAIL rvol: not enough volume behind the day")
             return None
         if not self._may_speak(self._touch_depth_adr or 0.0):

@@ -39,6 +39,9 @@ class Scanner:
         # it directly yet.
         self.indicators: dict[str, SessionIndicators] = {}
         self.curves: dict[str, VolumeCurve] = {}
+        # The trader's biases, symbol -> one with a .direction: Live shares
+        # its PriceAlertBook's. AVT drops its RVOL floor for a bias its way.
+        self.biases: dict = {}
 
         self.triggers: list[Trigger] = []
         # Full-run history, mirrors self.triggers -- pop_alerts()
@@ -56,6 +59,11 @@ class Scanner:
         self.skipped_zero_volume = 0
         self.bars_backfilled = 0
         self.skipped_no_levels: set[str] = set()
+
+    def _waive(self, setup: Setup, symbol: str) -> None:
+        if hasattr(setup, "waive_rvol"):
+            bias = self.biases.get(symbol)
+            setup.waive_rvol = bias is not None and bias.direction == setup.direction
 
     def _gate(self, bar: BarEvent) -> DailyLevels | None:
         """Bookkeeping shared by on_bar and backfill_bar: count the bar,
@@ -108,6 +116,7 @@ class Scanner:
                 setup = cls(**self.setup_kwargs.get(cls.name, {}))
                 self._state[key] = setup
             setup_trace = trace.setdefault(cls.name, []) if trace is not None else None
+            self._waive(setup, bar.symbol)
             trigger = setup.on_bar(bar, levels, indicators, curve, trace=setup_trace)
             if trigger is not None:
                 auto_grade = grade_trigger(trigger, levels, indicators)
@@ -171,5 +180,6 @@ class Scanner:
                 self._state[key] = setup
             # Return value and alert both dropped on the floor: this bar is
             # history, and history does not get announced.
+            self._waive(setup, bar.symbol)
             setup.on_bar(bar, levels, indicators, curve)
             setup.pop_alert()
