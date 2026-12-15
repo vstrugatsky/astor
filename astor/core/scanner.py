@@ -40,7 +40,8 @@ class Scanner:
         self.indicators: dict[str, SessionIndicators] = {}
         self.curves: dict[str, VolumeCurve] = {}
         # The trader's biases, symbol -> one with a .direction: Live shares
-        # its PriceAlertBook's. AVT drops its RVOL floor for a bias its way.
+        # its PriceAlertBook's. AVT drops its RVOL and range floors for a
+        # bias its way, and starts later.
         self.biases: dict = {}
 
         self.triggers: list[Trigger] = []
@@ -61,9 +62,9 @@ class Scanner:
         self.skipped_no_levels: set[str] = set()
 
     def _waive(self, setup: Setup, symbol: str) -> None:
-        if hasattr(setup, "waive_rvol"):
+        if hasattr(setup, "bias"):
             bias = self.biases.get(symbol)
-            setup.waive_rvol = bias is not None and bias.direction == setup.direction
+            setup.bias = bias is not None and bias.direction == setup.direction
 
     def _gate(self, bar: BarEvent) -> DailyLevels | None:
         """Bookkeeping shared by on_bar and backfill_bar: count the bar,

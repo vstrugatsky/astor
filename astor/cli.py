@@ -170,6 +170,7 @@ def _setup_kwargs(args: argparse.Namespace) -> dict:
         "rearm_adr": args.avt_rearm_adr if args.avt_rearm_adr >= 0 else None,
         "stop_adr": args.avt_stop_adr,
         "earliest_touch": parse_hhmm(args.avt_earliest_touch),
+        "bias_earliest_touch": parse_hhmm(args.avt_bias_earliest_touch),
         "require_deeper_touch": args.avt_require_deeper_touch,
         "exit_depth_mult": args.avt_exit_depth_mult,
         "max_loss_dollars": args.max_loss,
@@ -1134,7 +1135,7 @@ async def cmd_live(args: argparse.Namespace) -> int:
     try:
         driver = LiveDriver(ib, Path(args.cache_dir), args.bar_size, args.dry_run_trail)
         driver.max_loss = args.max_loss
-        # One set of biases: the alerts' and AVT's RVOL waiver
+        # One set of biases: the alerts', and AVT's for its waived floors
         scanner.biases = driver.price_alerts.biases
         driver.start_background()
         run_id = f"{driver.session:%Y%m%d}-live-{uuid.uuid4().hex[:8]}"
@@ -1624,6 +1625,12 @@ def _add_avt_args(p) -> None:
         help="Earliest HH:MM ET a touch counts -- AVWAP sits on top of price "
         "for the first few minutes, so everything touches it before the day "
         "has shape (AVT).",
+    )
+    p.add_argument(
+        "--avt-bias-earliest-touch",
+        default="09:40",
+        help="Earliest HH:MM ET a touch counts on a symbol with a bias declared "
+        "the setup's way, which also waives the RVOL and day-range floors (AVT).",
     )
     p.add_argument(
         "--avt-require-deeper-touch",

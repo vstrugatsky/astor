@@ -1776,6 +1776,7 @@ class _AVWAPTouchBase(Setup):
         rearm_adr: float | None = 0.15,
         stop_adr: float = 0.05,
         earliest_touch: time = time(9, 34),
+        bias_earliest_touch: time = time(9, 40),
         require_deeper_touch: bool = True,
         exit_depth_mult: float = 1.5,
         max_loss_dollars: float = 100.0,
@@ -1792,13 +1793,16 @@ class _AVWAPTouchBase(Setup):
         self.rearm_adr = rearm_adr
         self.stop_adr = stop_adr
         self.earliest_touch = earliest_touch
+        self.bias_earliest_touch = bias_earliest_touch
         self.require_deeper_touch = require_deeper_touch
         self.exit_depth_mult = exit_depth_mult
         self.max_loss_dollars = max_loss_dollars
         # The trader declared a bias this way on the symbol ('alert SYM l'):
-        # the touch and the trigger go without the RVOL floor. The scanner
-        # sets it bar by bar.
-        self.waive_rvol = False
+        # the touch and the trigger go without the RVOL floor or the day's
+        # range -- the trader has already judged the name -- but from
+        # bias_earliest_touch, so the opening minutes don't fire a touch on
+        # every biased name. The scanner sets it bar by bar.
+        self.bias = False
 
         # `_touch_bar` is the most recent bar to reach the band -- what the
         # staleness window counts from. `_pullback_bar` is the one that got
@@ -1980,7 +1984,8 @@ class _AVWAPTouchBase(Setup):
         # range is a bar or two wide, so a "break" is noise -- and a leg dead
         # from 09:32 stays dead all day when the extreme was set at the open
         # (TMUS 2026-10-09). No touch can count before the floor anyway.
-        after_floor = bar.start.time() >= self.earliest_touch
+        floor = self.bias_earliest_touch if self.bias else self.earliest_touch
+        after_floor = bar.start.time() >= floor
         if self._dead and self.rearm_adr is not None and recovery >= self.rearm_adr:
             # Back past AVWAP the trade's way, clear of it: whatever touches
             # AVWAP next is a new interaction. This bar is the departure, not
@@ -2071,12 +2076,14 @@ class _AVWAPTouchBase(Setup):
             if (
                 first_of_this_pullback
                 and self._may_speak(wick_depth_adr)
-                and _leg_is_big_enough(
-                    qualifying_size, adr, indicators.session_low,
-                    self.min_day_range_adr, self.min_day_range_pct,
-                    self.min_day_range_pct_adr,
-                )
-                and (self.waive_rvol or (rvol is not None and rvol >= min_rvol))
+                and (self.bias or (
+                    _leg_is_big_enough(
+                        qualifying_size, adr, indicators.session_low,
+                        self.min_day_range_adr, self.min_day_range_pct,
+                        self.min_day_range_pct_adr,
+                    )
+                    and rvol is not None and rvol >= min_rvol
+                ))
             ):
                 stop = self._stop_from_avwap(avwap, yard)
                 # Sized at the price the trigger would fire, not at the
@@ -2114,7 +2121,7 @@ class _AVWAPTouchBase(Setup):
             # Would have been a touch on distance alone -- say why it wasn't,
             # rather than leaving a silent gap where a trigger was expected.
             why = (
-                f"before the {self.earliest_touch:%H:%M} floor"
+                f"before the {floor:%H:%M} floor"
                 if not after_floor
                 else f"session is not going the trade's way (from open {from_open_adr:+.3f} ADR)"
             )
@@ -2225,13 +2232,13 @@ class _AVWAPTouchBase(Setup):
                 "so nothing continued here"
             )
             return None
-        if not _leg_is_big_enough(
+        if not self.bias and not _leg_is_big_enough(
             qualifying_size, adr, indicators.session_low,
             self.min_day_range_adr, self.min_day_range_pct, self.min_day_range_pct_adr,
         ):
             candidate("FAIL range: the day has not moved enough to be worth joining")
             return None
-        if not self.waive_rvol and (rvol is None or rvol < min_rvol):
+        if not self.bias and (rvol is None or rvol < min_rvol):
             candidate("FAIL rvol: not enough volume behind the day")
             return None
         if not self._may_speak(self._touch_depth_adr or 0.0):

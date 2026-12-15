@@ -1871,14 +1871,15 @@ def test_avt_touch_alert_needs_the_same_day_quality_as_a_trigger() -> None:
 
 
 
-def test_avt_drops_the_rvol_floor_for_a_bias_its_way() -> None:
-    """A bias declared the setup's way ('alert AVT l') waives RVOL for the
-    touch alert and the trigger; no bias, or the other way, keeps it."""
+def test_avt_with_a_bias_its_way() -> None:
+    """A bias declared the setup's way ('alert AVT l') waives RVOL and the
+    day's range for the touch alert and the trigger, but starts at 9:40; no
+    bias, or the other way, keeps the floors."""
     from types import SimpleNamespace as NS
 
-    def run(bias):
-        sc = _avt_scanner(AVWAPTouchLong)
-        # Ten times the average volume at every minute: RVOL far under any floor
+    def run(bias, **kwargs):
+        sc = _avt_scanner(AVWAPTouchLong, setup_kwargs=kwargs or None)
+        # A huge average at every minute: RVOL far under any floor
         sc.curves["AVT"] = VolumeCurve("AVT", sessions=10, cum_volume_by_minute={
             (OPEN + timedelta(minutes=i)).timetz().replace(tzinfo=None): 1e9 for i in range(60)})
         if bias:
@@ -1892,6 +1893,11 @@ def test_avt_drops_the_rvol_floor_for_a_bias_its_way() -> None:
     check("no bias: RVOL holds both back", run(None), (0, 0))
     check("long bias: both", run("long"), (1, 1))
     check("short bias: not AVT-L's", run("short"), (0, 0))
+    check("a day too narrow, biased: both", run("long", min_day_range_adr=99.0, min_day_range_pct=0.0), (1, 1))
+    # The touches are at 10:04-10:05: a bias floor after them holds them back
+    check("before the bias floor: nothing", run("long", bias_earliest_touch=time(10, 6)), (0, 0))
+    check("default bias floor", AVWAPTouchLong().bias_earliest_touch, time(9, 40))
+
 
 def test_avt_target_is_measured_from_the_touch() -> None:
     """A pullback that only grazed the band was already most of the way
