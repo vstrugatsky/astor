@@ -463,6 +463,18 @@ def test_thin_names_stay_quiet() -> None:
     check("bias, thin: nothing", book.on_bar(_bars((100.2, 100.2, 100.2))[0], lv, thin_ind), [])
     check("used up", (w.avwap_armed, w.fired), (False, {}))
 
+
+def test_add_with_a_bias() -> None:
+    """`add ASYS l`: the symbol, and its bias; a list stays a list."""
+    from astor.cli import split_add
+
+    check("bias", split_add("asys l"), (["ASYS"], [AlertSpec("ASYS", "bias", ">")]))
+    check("bias and a level", split_add("META s, < 640")[1],
+          [AlertSpec("META", "bias", "<"), AlertSpec("META", "price", "<", price=640.0)])
+    check("symbols", [split_add(r) for r in ("AAPL MSFT", "AAPL,S", "AAPL, S")],
+          [(["AAPL", "MSFT"], []), (["AAPL", "S"], []), (["AAPL", "S"], [])])
+    raises("a bad alert, not a symbol list", split_add, "ASYS > foo")
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 

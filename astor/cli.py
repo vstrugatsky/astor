@@ -107,6 +107,20 @@ def split_symbols(raw: str) -> list[str]:
     return list(seen)
 
 
+def split_add(raw: str) -> tuple[list[str], list]:
+    """`add`'s argument: symbols, or one symbol and alerts for it, as typed
+    after `alert` -- 'ASYS l', 'META s, < 640'. The symbols, and the
+    alerts. A list of two whose second is L or S (Loews, SentinelOne)
+    reads as a bias: 'add AAPL,S' adds them both."""
+    words = raw.split(maxsplit=1)
+    if len(words) == 2 and "," not in words[0]:
+        first = words[1].split()[0].rstrip(",").lower()
+        if first in ("l", "long", "s", "short", "g2r", "r2g") or first[0] in "<>":
+            specs = parse_alerts(raw)
+            return [specs[0].symbol], specs
+    return split_symbols(raw), []
+
+
 def parse_symbols(args: argparse.Namespace) -> list[str]:
     raw = ""
     if args.tickers_file:
@@ -1203,7 +1217,7 @@ async def cmd_live(args: argparse.Namespace) -> int:
 
 
 _CONSOLE_COMMANDS = (
-    "Commands: 'add SYM1,SYM2', 'remove|rem|rm SYM1,SYM2', 'track SYM [ENTRY STOP] [ACCOUNT]', "
+    "Commands: 'add SYM1,SYM2', 'add SYM l|s' (with a bias; any alert works: 'add META s, < 640'), 'remove|rem|rm SYM1,SYM2', 'track SYM [ENTRY STOP] [ACCOUNT]', "
     "'trail SYM [ENTRY STOP] [ACCOUNT] [1.5R] [PCT gb|avwap|be ...] [close 2.5R|close exit]' "
     "(e.g. 'trail XYZ 1.5R 35% gb 35% avwap 30% be close exit'; track takes the same), "
     "'untrail SYM [ACCOUNT]', 'untrack SYM [ACCOUNT]', "
@@ -1351,10 +1365,17 @@ async def _live_console(
             continue
 
         if cmd == "add":
-            symbols = split_symbols(rest)
-            if not symbols:
-                print("Usage: add SYM1,SYM2,...")
+            try:
+                symbols, specs = split_add(rest)
+            except CommandError as e:
+                print(f"  {e}")
                 continue
+            if not symbols:
+                print("Usage: add SYM1,SYM2,...  or  add SYM l|s[, < PRICE ...]")
+                continue
+            # A bias or alert on a symbol already watched: just the alerts
+            watched = driver.status()
+            symbols = [s for s in symbols if not specs or (s not in watched["live"] and s not in watched["pending"])]
             room = cap - driver.symbol_count() if cap else None
             if room is not None and len(symbols) > room:
                 print(
@@ -1362,10 +1383,15 @@ async def _live_console(
                     f"{driver.symbol_count()}) -- add fewer or remove some first."
                 )
                 continue
-            results = await driver.add_symbols(scanner, symbols, run_id, store)
+            results = await driver.add_symbols(scanner, symbols, run_id, store) if symbols else {}
             for sym, status in results.items():
                 print(f"  {sym}: {status}")
-            print(f"Tracking {driver.symbol_count()}/{cap or '∞'}")
+            # After the add: a bias seeds from the day so far, backfilled
+            if specs and results.get(specs[0].symbol) != "failed":
+                for spec in specs:
+                    print(f"  {driver.add_price_alert(scanner, spec)}")
+            if results:
+                print(f"Tracking {driver.symbol_count()}/{cap or '∞'}")
         elif cmd in ("remove", "rem", "rm"):
             symbols = split_symbols(rest)
             if not symbols:
