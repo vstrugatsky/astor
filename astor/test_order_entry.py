@@ -835,6 +835,16 @@ def test_modify_transmits_a_bracket_child() -> None:
     check("sent and echoed", (ok, t.order.lmtPrice), (True, 22.42))
 
 
+
+def test_overnight_is_20_to_4() -> None:
+    from datetime import datetime
+
+    from astor.drivers.live import is_overnight
+
+    at = [datetime(2026, 12, 14, h, m) for h, m in ((19, 59), (20, 0), (23, 30), (3, 59), (4, 0), (12, 0))]
+    check("20:00 to 4:00, the break included", [is_overnight(t) for t in at],
+          [False, True, True, True, False, False])
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 

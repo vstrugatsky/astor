@@ -105,6 +105,20 @@ from astor.drivers.shortable import ShortableList
 logger = logging.getLogger(__name__)
 
 RTH_OPEN = time(9, 30)
+# IBKR's overnight session (EARLY+DAY in IBKR Desktop): outside it, an
+# outsideRth limit works; inside it, only one sent with includeEarly, which
+# needs IB Gateway 10.53 and ib_async 3 -- astor doesn't send it yet.
+OVERNIGHT_FROM, OVERNIGHT_TO = time(20, 0), time(4, 0)
+OVERNIGHT_WARNING = (
+    "overnight: astor can't send EARLY+DAY yet -- this waits until 4:00 ET;"
+    " for now use IBKR Desktop"
+)
+
+
+def is_overnight(now: datetime) -> bool:
+    """`now` (ET) in the overnight session, 20:00 to 4:00 -- including
+    the 20:00-21:00 break, when nothing trades either."""
+    return now.time() >= OVERNIGHT_FROM or now.time() < OVERNIGHT_TO
 # ORB: how long after the range ends before its bars are read, and how
 # many reads (half a second apart) to wait for the last minute's bar
 ORB_SETTLE_SECONDS = 1.0
@@ -1849,6 +1863,8 @@ class LiveDriver:
                     f"you are {side} {abs(p.position):g} in {_account_tag(p.account).strip(' []')}"
                     f" -- this opens a {req.direction}; 'exit {req.symbol}' closes"
                 ))
+        if req.order_type == "LMT" and is_overnight(datetime.now(ET)):
+            notes.append(_accent(OVERNIGHT_WARNING, _ANSI_RED))
         if not in_rth:
             notes.append({
                 "MKT": "queued for the open",
@@ -2194,6 +2210,8 @@ class LiveDriver:
             f"{'' if whole else f' of {abs(held):g}'} {kind}"
             f"  [{_account_tag(account).strip(' []')}]; {stop_text}"
             + ("; ends track/trail" if whole and tracked else "")
+            + (f"; {_accent(OVERNIGHT_WARNING, _ANSI_RED)}"
+               if req.order_type == "LMT" and is_overnight(datetime.now(ET)) else "")
         )
         return ExitPlanned(account, long, n, whole, stops, working, summary)
 
