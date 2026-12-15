@@ -32,7 +32,7 @@ long (a short mirrors it):
               2026-12-09 when any close below re-armed it).
     r2g       a close more than 0.05 ADR above the prior close; re-arms on
               a close more than 0.05 ADR below it.
-    reversal  a drop of 0.4 ADR, highest high to lowest low after it, then
+    reversal  a drop of 0.5 ADR, highest high to lowest low after it, then
               a close 0.2 ADR off that low on a later bar. The next needs a
               fresh drop from a high made after it.
 
@@ -70,7 +70,7 @@ ALERT_USAGE = (
 # The bias signals, in ADR(14) dollars
 BIAS_AVWAP_ADR = 0.05   # past AVWAP: AVT's recovery_adr
 BIAS_DAY_ADR = 0.05     # past the prior close, as BIAS_AVWAP_ADR
-REVERSAL_LEG_ADR = 0.4  # the move against the bias
+REVERSAL_LEG_ADR = 0.5  # the move against the bias (0.4 until 2026-12-14)
 REVERSAL_BACK_ADR = 0.2  # and back
 _BIAS_WORDS = {"l": ">", "long": ">", "s": "<", "short": "<"}
 # How far the other side of its level a plain alert has to have been to arm
