@@ -1873,11 +1873,13 @@ def test_avt_touch_alert_needs_the_same_day_quality_as_a_trigger() -> None:
 
 def test_avt_with_a_bias_its_way() -> None:
     """A bias declared the setup's way ('alert AVT l') waives RVOL and the
-    day's range for the touch alert and the trigger, but starts at 9:40; no
-    bias, or the other way, keeps the floors."""
+    day's range for the touch alert and the trigger, but starts at 9:40 and
+    needs 50,000 shares and $5m traded; no bias, or the other way, keeps
+    the floors."""
+    import dataclasses
     from types import SimpleNamespace as NS
 
-    def run(bias, **kwargs):
+    def run(bias, scale=1.0, **kwargs):
         sc = _avt_scanner(AVWAPTouchLong, setup_kwargs=kwargs or None)
         # A huge average at every minute: RVOL far under any floor
         sc.curves["AVT"] = VolumeCurve("AVT", sessions=10, cum_volume_by_minute={
@@ -1886,6 +1888,7 @@ def test_avt_with_a_bias_its_way() -> None:
             sc.biases["AVT"] = NS(direction=bias)
         alerts, triggers = [], []
         for b in _avt_long_bars():
+            b = dataclasses.replace(b, volume=b.volume * scale)
             triggers.extend(sc.on_bar(b))
             alerts.extend(sc.pop_alerts())
         return len(alerts), len(triggers)
@@ -1897,6 +1900,8 @@ def test_avt_with_a_bias_its_way() -> None:
     # The touches are at 10:04-10:05: a bias floor after them holds them back
     check("before the bias floor: nothing", run("long", bias_earliest_touch=time(10, 6)), (0, 0))
     check("default bias floor", AVWAPTouchLong().bias_earliest_touch, time(9, 40))
+    # 230,000 shares by the touch, ~$23m: a tenth is under 50,000 shares
+    check("a thin name, biased: nothing", run("long", scale=0.1), (0, 0))
 
 
 def test_avt_target_is_measured_from_the_touch() -> None:

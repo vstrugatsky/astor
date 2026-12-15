@@ -38,6 +38,7 @@ from typing import ClassVar
 from astor.core.commissions import shares_for_risk
 from astor.core.grading import rvol_threshold
 from astor.core.indicators import SessionIndicators, compute_rvol
+from astor.core.price_alerts import thin
 from astor.core.types import (
     BarEvent,
     CapitulationAlert,
@@ -1801,7 +1802,9 @@ class _AVWAPTouchBase(Setup):
         # the touch and the trigger go without the RVOL floor or the day's
         # range -- the trader has already judged the name -- but from
         # bias_earliest_touch, so the opening minutes don't fire a touch on
-        # every biased name. The scanner sets it bar by bar.
+        # every biased name, and not on a thin one: the price alerts' floor
+        # of 50,000 shares and $5m so far today. The scanner sets it bar by
+        # bar.
         self.bias = False
 
         # `_touch_bar` is the most recent bar to reach the band -- what the
@@ -2076,7 +2079,7 @@ class _AVWAPTouchBase(Setup):
             if (
                 first_of_this_pullback
                 and self._may_speak(wick_depth_adr)
-                and (self.bias or (
+                and (not thin(indicators) if self.bias else (
                     _leg_is_big_enough(
                         qualifying_size, adr, indicators.session_low,
                         self.min_day_range_adr, self.min_day_range_pct,
@@ -2240,6 +2243,9 @@ class _AVWAPTouchBase(Setup):
             return None
         if not self.bias and (rvol is None or rvol < min_rvol):
             candidate("FAIL rvol: not enough volume behind the day")
+            return None
+        if self.bias and thin(indicators):
+            candidate("FAIL thin: under 50,000 shares or $5m today, bias or not")
             return None
         if not self._may_speak(self._touch_depth_adr or 0.0):
             candidate(
