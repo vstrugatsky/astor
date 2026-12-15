@@ -1896,7 +1896,11 @@ def test_avt_with_a_bias_its_way() -> None:
     check("no bias: RVOL holds both back", run(None), (0, 0))
     check("long bias: both", run("long"), (1, 1))
     check("short bias: not AVT-L's", run("short"), (0, 0))
-    check("a day too narrow, biased: both", run("long", min_day_range_adr=99.0, min_day_range_pct=0.0), (1, 1))
+    check("a day too narrow for the usual floor, biased: both",
+          run("long", min_day_range_adr=99.0, min_day_range_pct=0.0), (1, 1))
+    # The day spans 99.50-104.00, 2.25x the $2 ADR: a bias floor past it holds it back
+    check("under the bias's own range floor: nothing", run("long", bias_min_day_range_adr=2.3), (0, 0))
+    check("default bias range floor", AVWAPTouchLong().bias_min_day_range_adr, 0.5)
     # The touches are at 10:04-10:05: a bias floor after them holds them back
     check("before the bias floor: nothing", run("long", bias_earliest_touch=time(10, 6)), (0, 0))
     check("default bias floor", AVWAPTouchLong().bias_earliest_touch, time(9, 40))

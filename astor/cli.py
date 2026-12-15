@@ -171,6 +171,7 @@ def _setup_kwargs(args: argparse.Namespace) -> dict:
         "stop_adr": args.avt_stop_adr,
         "earliest_touch": parse_hhmm(args.avt_earliest_touch),
         "bias_earliest_touch": parse_hhmm(args.avt_bias_earliest_touch),
+        "bias_min_day_range_adr": args.avt_bias_min_day_range_adr,
         "require_deeper_touch": args.avt_require_deeper_touch,
         "exit_depth_mult": args.avt_exit_depth_mult,
         "max_loss_dollars": args.max_loss,
@@ -1631,6 +1632,13 @@ def _add_avt_args(p) -> None:
         default="09:40",
         help="Earliest HH:MM ET a touch counts on a symbol with a bias declared "
         "the setup's way, which also waives the RVOL and day-range floors (AVT).",
+    )
+    p.add_argument(
+        "--avt-bias-min-day-range-adr",
+        type=float,
+        default=0.5,
+        help="With a bias declared the setup's way, the day's move needed, in "
+        "ADR(14), in place of the usual range floors (AVT).",
     )
     p.add_argument(
         "--avt-require-deeper-touch",
