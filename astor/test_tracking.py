@@ -368,7 +368,7 @@ def _driver_holding(*held: tuple[str, str, float]):
     from astor.drivers.live import LiveDriver
 
     d = LiveDriver.__new__(LiveDriver)
-    d.tracker, d.trailer = SellRuleTracker(), TrailTracker()
+    d.tracker, d.trailer, d._retired = SellRuleTracker(), TrailTracker(), {}
     positions = [NS(contract=NS(symbol=s), account=a, position=n) for s, a, n in held]
     d.ib = NS(positions=lambda: positions)
     return d
@@ -398,6 +398,57 @@ def test_flat_position_ends_an_unnamed_trade_only_when_nothing_is_held() -> None
     d.tracker.track("CCXI", 10.77, 10.50)
     d._on_position(_flat("CCXI", "U1234566"))
     check("held nowhere -> dropped", d.tracker.trades, {})
+
+
+def _driver_short(avg_cost: float, shares: float = -91):
+    from types import SimpleNamespace as NS
+
+    d = _driver_holding()
+    d._retired, d._subs, d._pending = {}, {"BAH"}, set()
+    positions = [NS(contract=NS(symbol="BAH"), account="U1234566", position=shares, avgCost=avg_cost)]
+    d.ib = NS(positions=lambda: positions, managedAccounts=lambda: ["U1234566"])
+    return d
+
+
+def test_untrail_keeps_the_original_risk_for_a_later_track() -> None:
+    """BAH, 2026-12-16: trail moved the stop to breakeven, the trader
+    untrailed and tracked -- R must still be from the original stop."""
+    import asyncio
+
+    d = _driver_short(102.8198)
+    d.trailer.track("BAH", 102.83, 103.49, account="U1234566")
+    d.untrail("BAH", "U1234566")
+    out = asyncio.run(d._open_trade(None, "BAH", None, None, "r", None, None, "track"))
+    check("entry and original stop", out[:3], (102.83, 103.49, "U1234566"))
+
+
+def test_retired_levels_not_used_for_a_new_position() -> None:
+    d = _driver_short(95.10)
+    d.trailer.track("BAH", 102.83, 103.49, account="U1234566")
+    d.untrail("BAH", "U1234566")
+    check("entry far from the old one: not the same trade", d._known_trade("BAH", "U1234566"), None)
+    d = _driver_short(102.82, shares=91)
+    d.trailer.track("BAH", 102.83, 103.49, account="U1234566")
+    d.untrail("BAH", "U1234566")
+    check("long now: not the same trade", d._known_trade("BAH", "U1234566"), None)
+
+
+def test_track_refuses_a_breakeven_stop_from_ibkr() -> None:
+    import asyncio
+
+    import astor.drivers.live as live
+
+    d = _driver_short(102.8198)
+    real = live.resolve_open_trade
+    try:
+        for stop, refused in ((102.83, True), (102.50, True), (102.86, True), (102.95, False), (103.49, False)):
+            async def resolved(ib, symbol, account=None, stop=stop):
+                return 102.8198, stop, "U1234566"
+            live.resolve_open_trade = resolved
+            out = asyncio.run(d._open_trade(None, "BAH", None, None, "r", None, None, "track"))
+            check(f"stop {stop} refused", isinstance(out, str) and "original risk" in out, refused)
+    finally:
+        live.resolve_open_trade = real
 
 
 # -- exit plans: rules, shares, R coefficient, close ------------------------

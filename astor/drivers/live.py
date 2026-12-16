@@ -140,6 +140,16 @@ ACTIVATION_PACE_SECONDS = 0.75
 # most of a second per symbol out of an already-paced activation batch.
 BACKFILL_TIMEOUT = 15.0
 
+# An untracked trade's levels carry over to a later track/trail while IBKR's
+# average cost is within this percent of its entry: the same position, give
+# or take commissions (BAH: fill 102.83, average cost 102.82).
+RETIRED_ENTRY_PCT = 1.0
+
+# A stop read from IBKR this close to entry -- two ticks, or this percent of
+# it if more -- is taken as moved to breakeven, and gives no R. AVT's
+# tightest stops, 0.06 ADR, are about 0.09% on a quiet stock.
+BREAKEVEN_MARGIN_PCT = 0.05
+
 # Notifications bypass auto_grade entirely (2026-09-02, "for now" -- not a
 # permanent call) and use a flat time cutoff instead. grade_trigger
 # (astor.core.grading) was tuned around U&R/O&F and doesn't fit Reversal:
@@ -870,6 +880,12 @@ class LiveDriver:
         self._last_bar_start: dict[str, datetime] = {}
         self.tracker = SellRuleTracker()
         self.trailer = TrailTracker()
+        # Trades untracked or untrailed this session, by (symbol, account):
+        # their entry and original stop outlive the command, so a later
+        # track/trail of the same position still has its R. IBKR's stop
+        # can't stand in once it's at breakeven -- BAH, 2026-12-16, trail
+        # moved it there, track read it back as R 0.01.
+        self._retired: dict[tuple[str, str | None], TrackedTrade] = {}
         self.executor = TrailExecutor(
             ib, dry_run_trail, _print_trail_notice,
             lambda sym, shares, price: _print_fill_notice(sym, shares, price, "trail exit"),
@@ -1172,7 +1188,23 @@ class LiveDriver:
             ]
             if len(trades) == 1:
                 return trades[0]
-        return None
+        return self._retired_trade(symbol, account)
+
+    def _retired_trade(self, symbol: str, account: str | None) -> TrackedTrade | None:
+        """An untracked/untrailed trade whose position is still the one
+        held: same side, entry within RETIRED_ENTRY_PCT of IBKR's average
+        cost. A position closed and opened again since has its own R."""
+        found = [t for (sym, acct), t in self._retired.items()
+                 if sym == symbol and (account is None or acct in (account, None))]
+        if len(found) != 1:
+            return None
+        t = found[0]
+        held = [p for p in held_positions(self.ib, symbol) if p.account == (account or t.account)]
+        if len(held) != 1 or (held[0].position > 0) != (t.direction == "long"):
+            return None
+        if abs(held[0].avgCost - t.entry) > RETIRED_ENTRY_PCT / 100 * t.entry:
+            return None
+        return t
 
     async def _open_trade(
         self,
@@ -1221,6 +1253,16 @@ class LiveDriver:
                         f"'{verb} {symbol} ENTRY STOP'."
                     )
                 entry, stop, account = resolved
+                # A stop moved to breakeven, or past it, carries no R: the
+                # original is gone from IBKR.
+                long = self._held(symbol, account) > 0
+                margin = max(2 * (0.01 if entry >= 1.0 else 0.0001), BREAKEVEN_MARGIN_PCT / 100 * entry)
+                if (stop - entry if long else entry - stop) > -margin:
+                    return (
+                        f"{symbol}'s stop at IBKR ({stop:.2f}) is at or past entry {entry:.2f} "
+                        f"-- moved to breakeven or beyond, so it gives no R. Give the original "
+                        f"risk: '{verb} {symbol} ENTRY STOP'."
+                    )
 
         if symbol not in self._subs and symbol not in self._pending:
             results = await self.add_symbols(scanner, [symbol], run_id, store)
@@ -1435,13 +1477,18 @@ class LiveDriver:
         """Stop `track` and `trail` alike, in `account` or in every account
         -- the position goes back to the trader's hands. Orders already at
         IBKR stay as they are. Returns the trades dropped."""
-        return self.tracker.untrack(symbol, account) + self.trailer.untrack(symbol, account)
+        return self._retire(self.tracker.untrack(symbol, account) + self.trailer.untrack(symbol, account))
 
     def untrail(self, symbol: str, account: str | None = None) -> list[TrackedTrade]:
         """Stop `trail` only, in `account` or in every account: no more
         orders from it. A `track` is left alone, and so are the orders
         already at IBKR. Returns the trades dropped."""
-        return self.trailer.untrack(symbol, account)
+        return self._retire(self.trailer.untrack(symbol, account))
+
+    def _retire(self, dropped: list[TrackedTrade]) -> list[TrackedTrade]:
+        for t in dropped:
+            self._retired[(t.symbol, t.account)] = t
+        return dropped
 
     async def _act_on_trail_in_order(
         self, actions: list[TrailAction], run_id: str, store: TriggerStore
