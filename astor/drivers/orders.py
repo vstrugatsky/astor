@@ -263,12 +263,17 @@ def entry_orders(
         if req.order_type == "STP":
             parent.auxPrice = dec(req.price)
     exit_side = "SELL" if req.action == "BUY" else "BUY"
+    # The target works in every session, overnight too (EARLY+GTC): a
+    # limit at the trader's price, so a thin print fills it no worse. The
+    # stop waits for regular hours, where a thin print can't set it off.
     target = None if req.target is None else Order(
         action=exit_side,
         totalQuantity=req.qty,
         orderType="LMT",
         lmtPrice=req.target,
         tif="GTC",
+        outsideRth=True,
+        includeEarly=True,
         account=account,
     )
     if req.stop is None:

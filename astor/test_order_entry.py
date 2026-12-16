@@ -201,7 +201,9 @@ def test_lmt_entry_works_outside_regular_hours() -> None:
 
 def test_overnight_limits_include_early() -> None:
     """Sent 20:00-4:00 ET, an outside-hours limit goes EARLY+DAY, or it
-    waits until 4:00; at other times the day's EARLY session is over."""
+    waits until 4:00; at other times the day's EARLY session is over. The
+    target is EARLY+GTC whenever it's sent."""
+    import dataclasses
     from datetime import datetime
 
     from astor.drivers.orders import ET, describe_order, entry_orders, exit_order
@@ -211,14 +213,18 @@ def test_overnight_limits_include_early() -> None:
     parent, child, target = entry_orders(req, "U7654329", in_rth=False, now=night)
     check("overnight entry", (parent.outsideRth, parent.includeEarly), (True, True))
     check("described as IBKR Desktop does", describe_order(parent), "SELL 20 LMT 170.10 EARLY+DAY")
-    check("its stop and target don't", (child.includeEarly, target.includeEarly if target else False),
-          (False, False))
+    check("its stop doesn't", (child.outsideRth, child.includeEarly), (False, False))
     parent, _, _ = entry_orders(req, "U7654329", in_rth=False, now=pre)
     check("pre-market entry: outsideRth alone", (parent.outsideRth, parent.includeEarly), (True, False))
     check("overnight LMT exit", exit_order("BUY", 20, "U7654329", "LMT", 168.0, now=night).includeEarly, True)
     check("after-hours LMT exit", exit_order("BUY", 20, "U7654329", "LMT", 168.0,
                                             now=datetime(2026, 12, 15, 17, 0, tzinfo=ET)).includeEarly, False)
     check("an Adaptive exit never", exit_order("BUY", 20, "U7654329", "ADN", now=night).includeEarly, False)
+    req = dataclasses.replace(parse_enter("SPCX 20 stop 172.01", "short"), target=165.0)
+    for when, rth in ((night, False), (pre, False), (datetime(2026, 12, 15, 11, 0, tzinfo=ET), True)):
+        _, _, target = entry_orders(req, "U7654329", in_rth=rth, now=when)
+        check(f"the target works every session, sent {when:%H:%M}", describe_order(target).endswith("EARLY+GTC")
+              and target.outsideRth, True)
 
 
 def test_untyped_entry_is_marked() -> None:
@@ -588,7 +594,7 @@ def test_target_is_attached_beside_the_stop() -> None:
     check("target: a GTC buy limit for all of it",
           (target.action, target.orderType, o_lmt(target), target.tif, o_qty(target)),
           ("BUY", "LMT", 165.0, "GTC", 20))
-    check("regular hours only", target.outsideRth, False)
+    check("every session, overnight too", (target.outsideRth, target.includeEarly), (True, True))
     _, _, none = entry_orders(parse_enter("SPCX 20 lmt 170.10 stop 172.01 tgt none", "short"), "U7654329")
     check("none: no target", none, None)
 
