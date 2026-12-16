@@ -630,6 +630,66 @@ def test_partial_sale_survives_a_tranche_filling_mid_way() -> None:
     check("and says what happened", bool(out.text), True)
 
 
+def _bracket_executor(held: float, stop: float, target: float):
+    """A short-free long of `held` with the stop and target a bracket left:
+    one-cancels-all, and -- as at IBKR -- a cancel of one cancels the
+    other (PCOR, 2026-12-16)."""
+    from types import SimpleNamespace as NS
+
+    ex, trades, sent, state, run = _live_executor(held, [(held, stop)])
+    trades[0].order.ocaGroup = "G"
+    trades[0].order.tif, trades[0].order.outsideRth = "GTC", False
+    trades.append(
+        NS(contract=NS(symbol="XYZ"), orderStatus=NS(status="Submitted", filled=0), log=[],
+           order=NS(account="U1", action="SELL", orderType="LMT", tif="GTC", totalQuantity=held,
+                    lmtPrice=target, parentId=0, orderId=-9, ocaGroup="G"))
+    )
+    plain_cancel = ex._cancel
+
+    async def cancel(ts):
+        out = await plain_cancel(ts)
+        for t in ts:
+            for s in trades:
+                if s is not t and getattr(s.order, "ocaGroup", "") == t.order.ocaGroup \
+                        and s.orderStatus.status == "Submitted":
+                    s.orderStatus.status = "Cancelled"
+        return out
+
+    plain_place = ex.ib.placeOrder
+
+    def place(contract, order):
+        # a new stop shows among the open orders, as at IBKR
+        t = plain_place(NS(symbol="XYZ"), order)
+        if order.orderType == "STP":
+            order.parentId, order.orderId = 0, -(len(trades) + 10)
+            trades.append(t)
+        return t
+
+    ex._cancel, ex.ib.placeOrder = cancel, place
+    return ex, trades, sent, state, run
+
+
+def test_whole_exit_survives_the_target_taking_the_stop() -> None:
+    ex, trades, sent, state, run = _bracket_executor(96, 98.0, 106.0)
+    out = run(ex.exit(TrackedTrade("XYZ", 100.0, 98.0, account="U1")))
+    check("exited", out.ok, True)
+    check("the stop placed again, then the 96 sold",
+          [(o.orderType, o.totalQuantity) for o in sent], [("STP", 96), (sent[-1].orderType, 96)])
+    check("not a stop, the exit", sent[-1].orderType != "STP", True)
+    check("says so", "placed again at 96@98.00" in out.text, True)
+
+
+def test_partial_sale_to_one_share_keeps_it_protected() -> None:
+    """99 of 100 sold: no room for stop and target both, so the target
+    goes -- and takes the stop. The one share left must still be covered."""
+    ex, trades, sent, state, run = _bracket_executor(100, 98.0, 106.0)
+    out = run(ex.exit_shares(TrackedTrade("XYZ", 100.0, 98.0, account="U1"), 99))
+    check("sold", out.ok, True)
+    stops = [o for o in sent if o.orderType == "STP"]
+    check("a 1-share stop placed again at 98", [(o.totalQuantity, o.auxPrice) for o in stops], [(1, 98.0)])
+    check("99 sold", [o.totalQuantity for o in sent if o.orderType != "STP"], [99])
+
+
 def test_plan_shares_three_ways_and_levels() -> None:
     from astor.core.exit_plan import allocate, parse_trade_command
 

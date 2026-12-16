@@ -2064,6 +2064,14 @@ class LiveDriver:
                 dropped = await self.desk.drop_targets(sym, account, exit_side)
                 if dropped is not None and not dropped.ok:
                     return _order_line(sym, dropped)
+                # The stop the target took with it was placed again as a
+                # new order: the split works from that one.
+                if dropped is not None and not self.desk.dry_run:
+                    stops = protective_stops(
+                        working_orders(await self.ib.reqAllOpenOrdersAsync(), sym, account), exit_side
+                    )
+                    if not stops:
+                        return _order_line(sym, dropped) + f"; no stop left -- 'stop {sym} PRICE' to set one"
         outcome = await self.desk.set_stops(contract, account, exit_side, stops, tranches)
         if dropped is not None:
             outcome.text = f"{dropped.text} (a split stop retires it); {outcome.text}"
@@ -2110,7 +2118,14 @@ class LiveDriver:
             return why
         direction = "long" if long else "short"
         if req.cancel:
-            outcome = await self.desk.cancel(targets)
+            if not held:
+                # One-cancels-all at IBKR, a cancel included: the entry's
+                # stop would go with the target, and the entry fill naked.
+                return (f"A pending entry's target can't go alone -- IBKR cancels its stop with it."
+                        f" 'cancel {sym}' and enter again without a target.")
+            outcome = await self.desk.drop_targets(sym, account, "SELL" if long else "BUY")
+            if outcome is None:
+                return f"{sym} has no target."
             price = 0.0
         else:
             price = req.price
