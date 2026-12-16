@@ -32,8 +32,9 @@ long (a short mirrors it):
               2026-12-09 when any close below re-armed it).
     r2g       a close more than 0.05 ADR above the prior close; re-arms on
               a close more than 0.05 ADR below it.
-    reversal  a drop of 0.5 ADR, highest high to lowest low after it, then
-              a close 0.2 ADR off that low on a later bar. The next needs a
+    reversal  a drop of 0.5 ADR -- or 2.5% if still 0.4 ADR -- highest
+              high to lowest low after it, then a close 0.2 ADR off that
+              low on a later bar. The next needs a
               fresh drop from a high made after it.
 
 Nothing fires on a bar before 9:34, AVT's earliest touch: the opening
@@ -71,6 +72,8 @@ ALERT_USAGE = (
 BIAS_AVWAP_ADR = 0.05   # past AVWAP: AVT's recovery_adr
 BIAS_DAY_ADR = 0.05     # past the prior close, as BIAS_AVWAP_ADR
 REVERSAL_LEG_ADR = 0.5  # the move against the bias (0.4 until 2026-12-14)
+REVERSAL_LEG_PCT = 2.5  # or this percent of where it started,
+REVERSAL_LEG_PCT_ADR = 0.4  # if still this many ADR
 REVERSAL_BACK_ADR = 0.2  # and back
 _BIAS_WORDS = {"l": ">", "long": ">", "s": "<", "short": "<"}
 # How far the other side of its level a plain alert has to have been to arm
@@ -80,6 +83,20 @@ ALERTS_FROM = time(9, 34)
 # The day's volume so far a name needs before its alerts show
 MIN_SHARES = 50_000
 MIN_DOLLARS = 5_000_000
+
+
+def _leg_ok(leg: float, adr: float, start: float) -> bool:
+    """The reversal's leg is big enough: 0.5 ADR, or 2.5% of where it
+    started if still 0.4 ADR -- the REV setup's percent route, for a name
+    whose ADR runs wide (NET's 2.6% and 3.0% pullbacks on 2026-12-15 were
+    0.41x and 0.46x). The floor keeps a 15%-ADR name's 2.5% wiggles out:
+    without it, 47 reversals that day were 88; with it, 66."""
+    return leg >= REVERSAL_LEG_ADR * adr or (
+        REVERSAL_LEG_PCT > 0
+        and start > 0
+        and leg >= REVERSAL_LEG_PCT_ADR * adr
+        and leg / start * 100 >= REVERSAL_LEG_PCT
+    )
 
 
 def thin(indicators: SessionIndicators | None) -> bool:
@@ -374,7 +391,7 @@ class BiasWatch:
             self.far = far_px
         leg = self._past(self.start, self.far)
         back = self._past(close, self.far)
-        if not quiet and not on_this_bar and leg >= REVERSAL_LEG_ADR * adr and back >= REVERSAL_BACK_ADR * adr:
+        if not quiet and not on_this_bar and _leg_ok(leg, adr, self.start) and back >= REVERSAL_BACK_ADR * adr:
             out.append(("reversal", f"reversal: {leg / adr:.2f}x ADR {'down' if self.long else 'up'} "
                                     f"from {self.start:.2f} to {self.far:.2f}, back {back / adr:.2f}x"))
             self.start, self.far = start_px, None   # the next needs a fresh leg

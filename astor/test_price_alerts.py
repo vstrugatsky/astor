@@ -302,7 +302,19 @@ def test_bias_reversal() -> None:
     check("a 1.00 drop is too small", [("reversal" in g) for g in got], [False, False, False])
     w = BiasWatch(parse_alert("XYZ l"))
     got = _run(w, _bars((110.0, 109.8, 109.9), (109.9, 108.65, 108.7), (109.4, 109.2, 109.3)))
-    check("1.35, 0.45 ADR: under 0.5", [("reversal" in g) for g in got], [False, False, False])
+    check("1.35, 0.45 ADR: under 0.5, and 1.2%", [("reversal" in g) for g in got], [False, False, False])
+    # The percent route: 2.5% of the high, if still 0.4 ADR (1.20)
+    for high, drop, fires, why in (
+        (50.0, 1.35, True, "2.7%, 0.45 ADR: fires"),
+        (50.0, 1.20, False, "2.4%: short of 2.5%"),
+        (30.0, 1.35, True, "4.5%, 0.45 ADR: fires"),
+        (30.0, 1.05, False, "3.5%, but 0.35 ADR: under the 0.4 floor"),
+    ):
+        w = BiasWatch(parse_alert("XYZ l"))
+        low = high - drop
+        got = _run(w, _bars((high, high - 0.2, high - 0.1), (high - 0.1, low, low + 0.05),
+                            (low + 0.7, low + 0.5, low + 0.65)))
+        check(why, [("reversal" in g) for g in got], [False, False, fires])
     w = BiasWatch(parse_alert("XYZ l"))
     got = _run(w, _bars((110.0, 108.5, 109.2)))
     check("all in one bar: a wick, not a reversal", got, [[]])
