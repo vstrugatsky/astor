@@ -1875,15 +1875,15 @@ def test_avt_with_a_bias_its_way() -> None:
     """A bias declared the setup's way ('alert AVT l') waives RVOL and the
     day's range for the touch alert and the trigger, but starts at 9:40 and
     needs 50,000 shares and $5m traded; no bias, or the other way, keeps
-    the floors."""
+    the floors. Either rule passes a biased touch: a bias never costs one."""
     import dataclasses
     from types import SimpleNamespace as NS
 
-    def run(bias, scale=1.0, **kwargs):
+    def run(bias, scale=1.0, avg=1e9, **kwargs):
         sc = _avt_scanner(AVWAPTouchLong, setup_kwargs=kwargs or None)
         # A huge average at every minute: RVOL far under any floor
         sc.curves["AVT"] = VolumeCurve("AVT", sessions=10, cum_volume_by_minute={
-            (OPEN + timedelta(minutes=i)).timetz().replace(tzinfo=None): 1e9 for i in range(60)})
+            (OPEN + timedelta(minutes=i)).timetz().replace(tzinfo=None): avg for i in range(60)})
         if bias:
             sc.biases["AVT"] = NS(direction=bias)
         alerts, triggers = [], []
@@ -1906,6 +1906,12 @@ def test_avt_with_a_bias_its_way() -> None:
     check("default bias floor", AVWAPTouchLong().bias_earliest_touch, time(9, 40))
     # 230,000 shares by the touch, ~$23m: a tenth is under 50,000 shares
     check("a thin name, biased: nothing", run("long", scale=0.1), (0, 0))
+    # With RVOL that passes the usual rule, the bias's rule doesn't matter
+    # (IQMX 2026-12-15 10:19: thin, but the usual rule passed)
+    check("thin, RVOL fine, no bias: both", run(None, scale=0.1, avg=1.0), (1, 1))
+    check("thin, RVOL fine, biased: still both", run("long", scale=0.1, avg=1.0), (1, 1))
+    check("before the bias floor, RVOL fine: both",
+          run("long", avg=1.0, bias_earliest_touch=time(10, 6)), (1, 1))
 
 
 def test_avt_target_is_measured_from_the_touch() -> None:

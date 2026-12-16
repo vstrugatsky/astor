@@ -1801,13 +1801,14 @@ class _AVWAPTouchBase(Setup):
         self.exit_depth_mult = exit_depth_mult
         self.max_loss_dollars = max_loss_dollars
         # The trader declared a bias this way on the symbol ('alert SYM l'):
-        # the touch and the trigger go without the RVOL floor, and with a
-        # lower one for the day's range, bias_min_day_range_adr (no percent
-        # route) -- the trader has already judged the name -- but from
-        # bias_earliest_touch, so the opening minutes don't fire a touch on
-        # every biased name, and not on a thin one: the price alerts' floor
-        # of 50,000 shares and $5m so far today. The scanner sets it bar by
-        # bar.
+        # a touch passes on the usual rule or on the bias's own -- no RVOL
+        # floor, a lower one for the day's range, bias_min_day_range_adr (no
+        # percent route), since the trader has already judged the name; but
+        # a touch from bias_earliest_touch, so the opening minutes don't fire
+        # on every biased name, and not on a thin one (the price alerts'
+        # floor). Either, so a bias never costs an alert (IQMX 2026-12-15
+        # 10:19 passed the usual rule but was thin). The scanner sets it bar
+        # by bar.
         self.bias = False
 
         # `_touch_bar` is the most recent bar to reach the band -- what the
@@ -1990,8 +1991,7 @@ class _AVWAPTouchBase(Setup):
         # range is a bar or two wide, so a "break" is noise -- and a leg dead
         # from 09:32 stays dead all day when the extreme was set at the open
         # (TMUS 2026-10-09). No touch can count before the floor anyway.
-        floor = self.bias_earliest_touch if self.bias else self.earliest_touch
-        after_floor = bar.start.time() >= floor
+        after_floor = bar.start.time() >= self.earliest_touch
         if self._dead and self.rearm_adr is not None and recovery >= self.rearm_adr:
             # Back past AVWAP the trade's way, clear of it: whatever touches
             # AVWAP next is a new interaction. This bar is the departure, not
@@ -2082,14 +2082,8 @@ class _AVWAPTouchBase(Setup):
             if (
                 first_of_this_pullback
                 and self._may_speak(wick_depth_adr)
-                and (self._biased_day_ok(indicators, day_range_adr) if self.bias else (
-                    _leg_is_big_enough(
-                        qualifying_size, adr, indicators.session_low,
-                        self.min_day_range_adr, self.min_day_range_pct,
-                        self.min_day_range_pct_adr,
-                    )
-                    and rvol is not None and rvol >= min_rvol
-                ))
+                and self._day_fails(indicators, bar, qualifying_size, adr, day_range_adr,
+                                    rvol, min_rvol) is None
             ):
                 stop = self._stop_from_avwap(avwap, yard)
                 # Sized at the price the trigger would fire, not at the
@@ -2127,7 +2121,7 @@ class _AVWAPTouchBase(Setup):
             # Would have been a touch on distance alone -- say why it wasn't,
             # rather than leaving a silent gap where a trigger was expected.
             why = (
-                f"before the {floor:%H:%M} floor"
+                f"before the {self.earliest_touch:%H:%M} floor"
                 if not after_floor
                 else f"session is not going the trade's way (from open {from_open_adr:+.3f} ADR)"
             )
@@ -2238,21 +2232,10 @@ class _AVWAPTouchBase(Setup):
                 "so nothing continued here"
             )
             return None
-        if self.bias and day_range_adr < self.bias_min_day_range_adr:
-            candidate(f"FAIL range: the day has moved {day_range_adr:.2f}x ADR, under the "
-                      f"{self.bias_min_day_range_adr:g}x a bias needs")
-            return None
-        if not self.bias and not _leg_is_big_enough(
-            qualifying_size, adr, indicators.session_low,
-            self.min_day_range_adr, self.min_day_range_pct, self.min_day_range_pct_adr,
-        ):
-            candidate("FAIL range: the day has not moved enough to be worth joining")
-            return None
-        if not self.bias and (rvol is None or rvol < min_rvol):
-            candidate("FAIL rvol: not enough volume behind the day")
-            return None
-        if self.bias and thin(indicators):
-            candidate("FAIL thin: under 50,000 shares or $5m today, bias or not")
+        failed = self._day_fails(indicators, self._pullback_bar, qualifying_size, adr,
+                                 day_range_adr, rvol, min_rvol)
+        if failed is not None:
+            candidate(f"FAIL {failed}")
             return None
         if not self._may_speak(self._touch_depth_adr or 0.0):
             candidate(
@@ -2317,9 +2300,32 @@ class _AVWAPTouchBase(Setup):
         )
 
 
-    def _biased_day_ok(self, indicators: SessionIndicators, day_range_adr: float) -> bool:
-        """With a bias: moved far enough, and not thin."""
-        return day_range_adr >= self.bias_min_day_range_adr and not thin(indicators)
+    def _day_fails(self, indicators: SessionIndicators, touch: BarEvent | None,
+                   qualifying_size: float, adr: float, day_range_adr: float,
+                   rvol: float | None, min_rvol: float) -> str | None:
+        """Why the day isn't worth joining, or None when it is: the usual
+        rule -- range and RVOL -- or with a bias, the bias's own. `touch`:
+        the touch's bar, which the bias's floor goes by."""
+        if not _leg_is_big_enough(
+            qualifying_size, adr, indicators.session_low,
+            self.min_day_range_adr, self.min_day_range_pct, self.min_day_range_pct_adr,
+        ):
+            usual = "range: the day has not moved enough to be worth joining"
+        elif rvol is None or rvol < min_rvol:
+            usual = "rvol: not enough volume behind the day"
+        else:
+            return None
+        if not self.bias:
+            return usual
+        if touch is not None and touch.start.time() < self.bias_earliest_touch:
+            biased = f"touched before {self.bias_earliest_touch:%H:%M}"
+        elif day_range_adr < self.bias_min_day_range_adr:
+            biased = f"moved {day_range_adr:.2f}x ADR, under {self.bias_min_day_range_adr:g}x"
+        elif thin(indicators):
+            biased = "thin: under the price alerts' volume floor"
+        else:
+            return None
+        return f"{usual}; and the bias's rule: {biased}"
 
     def pop_alert(self) -> TouchAlert | None:
         alert, self._pending_alert = self._pending_alert, None
