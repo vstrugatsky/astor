@@ -20,6 +20,7 @@ from astor.core.order_entry import (
     stop_problems,
     tranche_sizes,
 )
+from astor.drivers.ibnum import dec, o_aux, o_lmt, o_qty
 
 MANAGED = ["U1234566", "U7654329"]
 
@@ -192,10 +193,32 @@ def test_lmt_entry_works_outside_regular_hours() -> None:
     parent, child, _ = entry_orders(parse_enter("SPCX 20 lmt 170.10 stop 172.01", "short"), "U7654329", in_rth=False)
     check("LMT entry works pre-market", (parent.outsideRth, parent.algoStrategy), (True, ""))
     rth, _, _ = entry_orders(parse_enter("SPCX 20 lmt 170.10 stop 172.01", "short"), "U7654329")
-    check("in regular hours, an Adaptive limit", (rth.orderType, rth.algoStrategy, rth.lmtPrice), ("LMT", "Adaptive", 170.10))
+    check("in regular hours, an Adaptive limit", (rth.orderType, rth.algoStrategy, o_lmt(rth)), ("LMT", "Adaptive", 170.10))
     check("its stop waits for regular hours", child.outsideRth, False)
     parent, _, _ = entry_orders(parse_enter("SPCX 20 stp 170.10", "short"), "U7654329")
     check("STP entry waits for the open", parent.outsideRth, False)
+
+
+def test_overnight_limits_include_early() -> None:
+    """Sent 20:00-4:00 ET, an outside-hours limit goes EARLY+DAY, or it
+    waits until 4:00; at other times the day's EARLY session is over."""
+    from datetime import datetime
+
+    from astor.drivers.orders import ET, describe_order, entry_orders, exit_order
+
+    night, pre = datetime(2026, 12, 15, 22, 30, tzinfo=ET), datetime(2026, 12, 15, 7, 0, tzinfo=ET)
+    req = parse_enter("SPCX 20 lmt 170.10 stop 172.01", "short")
+    parent, child, target = entry_orders(req, "U7654329", in_rth=False, now=night)
+    check("overnight entry", (parent.outsideRth, parent.includeEarly), (True, True))
+    check("described as IBKR Desktop does", describe_order(parent), "SELL 20 LMT 170.10 EARLY+DAY")
+    check("its stop and target don't", (child.includeEarly, target.includeEarly if target else False),
+          (False, False))
+    parent, _, _ = entry_orders(req, "U7654329", in_rth=False, now=pre)
+    check("pre-market entry: outsideRth alone", (parent.outsideRth, parent.includeEarly), (True, False))
+    check("overnight LMT exit", exit_order("BUY", 20, "U7654329", "LMT", 168.0, now=night).includeEarly, True)
+    check("after-hours LMT exit", exit_order("BUY", 20, "U7654329", "LMT", 168.0,
+                                            now=datetime(2026, 12, 15, 17, 0, tzinfo=ET)).includeEarly, False)
+    check("an Adaptive exit never", exit_order("BUY", 20, "U7654329", "ADN", now=night).includeEarly, False)
 
 
 def test_untyped_entry_is_marked() -> None:
@@ -238,7 +261,7 @@ def test_a_stop_entry_already_through_goes_as_adaptive() -> None:
     check("not refused", isinstance(t, str), False)
     check("sent as Adaptive", (t.req.order_type, t.parent.algoStrategy), ("ADN", "Adaptive"))
     check("and says why", "already through the sell stop 30.35" in t.summary, True)
-    check("stop kept", t.child.auxPrice, 30.50)
+    check("stop kept", o_aux(t.child), 30.50)
 
     t = asyncio.run(_entry_driver(30.31, 30.30, 30.32, in_rth=False).prepare_entry(req))
     check("outside hours: a limit at the bid", (t.req.order_type, t.req.price), ("LMT", 30.30))
@@ -281,7 +304,7 @@ def test_stop_to_breakeven() -> None:
     ex, _ = _executor_holding(12, [(4, 542.62), (8, 529.0)])
     d = LiveDriver.__new__(LiveDriver)
     d.tracker, d.trailer, d.executor, d.desk = SellRuleTracker(), TrailTracker(), ex, NS(dry_run=True)
-    d.ib = NS(positions=lambda *a: [NS(contract=NS(symbol="XYZ"), account="U1", position=12, avgCost=536.6033)])
+    d.ib = NS(positions=lambda *a: [NS(contract=NS(symbol="XYZ"), account="U1", position=dec(12), avgCost=dec(536.6033))])
     store = NS(record_alert=lambda *a, **k: None, commit=lambda: None)
     out = asyncio.run(d._stop_to_breakeven("XYZ", "U1", "run", store))
     check("only the loose tranche moves, to avgCost rounded up", "move stop 529.00 -> 536.61" in out, True)
@@ -318,8 +341,8 @@ def test_exit_part_of_the_position() -> None:
     d._in_rth = rth
     store = NS(record_alert=lambda *a, **k: None, commit=lambda: None)
     out = run(d.exit_position(parse_exit("XYZ 35"), "run", store))
-    check("35 sold", [o.totalQuantity for o in sent], [35])
-    check("stops cover the 65 left", sum(t.order.totalQuantity for t in trades), 65)
+    check("35 sold", [o_qty(o) for o in sent], [35])
+    check("stops cover the 65 left", sum(o_qty(t.order) for t in trades), 65)
     check("trail keeps the rest", ("XYZ", "U1") in d.trailer.trades, True)
     check("and says what it did", "SELL 35" in out, True)
 
@@ -447,12 +470,12 @@ def test_sizing_on_the_worst_price_the_order_allows() -> None:
     t = asyncio.run(d.prepare_entry(parse_enter("XYZ stop 9.50 when 10.10 lim 10.20 loss 300", "long")))
     check("loss 300", t.req.qty, shares_for_risk(10.20, 9.50, 300.0, 0.01))
     t = asyncio.run(d.prepare_entry(parse_enter("XYZ stop 9.50 when 10.10 lim 10.20", "long")))
-    check("stop-limit order", (t.parent.orderType, t.parent.auxPrice, t.parent.lmtPrice), ("STP LMT", 10.10, 10.20))
+    check("stop-limit order", (t.parent.orderType, o_aux(t.parent), o_lmt(t.parent)), ("STP LMT", 10.10, 10.20))
 
     through = _entry_driver(10.15, 10.14, 10.16)
     t = asyncio.run(through.prepare_entry(parse_enter("XYZ stop 9.50 when 10.10 lim 10.20", "long")))
     check("through the trigger: a limit at the cap",
-          (t.req.order_type, t.parent.lmtPrice, t.parent.algoStrategy), ("LMT", 10.20, "Adaptive"))
+          (t.req.order_type, o_lmt(t.parent), t.parent.algoStrategy), ("LMT", 10.20, "Adaptive"))
     check("stop on the wrong side refused",
           asyncio.run(d.prepare_entry(parse_enter("XYZ stop 10.50", "long"))).startswith("NOT sent"), True)
     check("too wide for the loss",
@@ -563,7 +586,7 @@ def test_target_is_attached_beside_the_stop() -> None:
     req = parse_enter("SPCX 20 lmt 170.10 stop 172.01 tgt 165", "short")
     parent, stop, target = entry_orders(req, "U7654329")
     check("target: a GTC buy limit for all of it",
-          (target.action, target.orderType, target.lmtPrice, target.tif, target.totalQuantity),
+          (target.action, target.orderType, o_lmt(target), target.tif, o_qty(target)),
           ("BUY", "LMT", 165.0, "GTC", 20))
     check("regular hours only", target.outsideRth, False)
     _, _, none = entry_orders(parse_enter("SPCX 20 lmt 170.10 stop 172.01 tgt none", "short"), "U7654329")
@@ -572,13 +595,13 @@ def test_target_is_attached_beside_the_stop() -> None:
     # 3R from the planned entry: a short stop entry at 30.35, stop 30.50
     t = asyncio.run(_entry_driver(30.40, 30.39, 30.41).prepare_entry(
         parse_enter("ARQT 200 stp 30.35 stop 30.50", "short")))
-    check("3R below the trigger", t.target.lmtPrice, 29.9)
+    check("3R below the trigger", o_lmt(t.target), 29.9)
     plain = re.sub(r"\x1b\[[0-9;]*m", "", t.summary)
     check("shown", "target 29.90 (3R)" in plain, True)
     # Adaptive: from the market
     t = asyncio.run(_entry_driver(10.00, 9.99, 10.01).prepare_entry(
         parse_enter("NVDA 10 stop 9.50 tgt 2r", "long")))
-    check("2R above the market", t.target.lmtPrice, 11.0)
+    check("2R above the market", o_lmt(t.target), 11.0)
     t = asyncio.run(_entry_driver(10.00, 9.99, 10.01).prepare_entry(
         parse_enter("NVDA 10 stop 9.50 tgt 9.90", "long")))
     check("a target under the entry is refused", isinstance(t, str) and "target 9.90 is not above" in t, True)
@@ -611,7 +634,7 @@ def test_entry_sends_the_bracket_stop_last() -> None:
 def _target_trade(qty: float, price: float, oid: int = -9):
     from types import SimpleNamespace as NS
 
-    return NS(contract=NS(symbol="XYZ"), orderStatus=NS(status="Submitted", filled=0), log=[],
+    return NS(contract=NS(symbol="XYZ"), orderStatus=NS(status="Submitted", filled=dec(0)), log=[],
               order=NS(account="U1", action="SELL", orderType="LMT", totalQuantity=qty,
                        lmtPrice=price, tif="GTC", parentId=0, orderId=oid,
                        algoStrategy="", algoParams=[]))
@@ -625,9 +648,9 @@ def test_partial_sale_shrinks_the_target() -> None:
     tgt = _target_trade(100, 106.0)
     trades.append(tgt)
     out = run(ex.exit_shares(TrackedTrade("XYZ", 100.0, 97.0, account="U1"), 35))
-    check("sold", (out.ok, [o.totalQuantity for o in sent]), (True, [35]))
-    check("stop covers the 65 left", trades[0].order.totalQuantity, 65)
-    check("so does the target", tgt.order.totalQuantity, 65)
+    check("sold", (out.ok, [o_qty(o) for o in sent]), (True, [35]))
+    check("stop covers the 65 left", o_qty(trades[0].order), 65)
+    check("so does the target", o_qty(tgt.order), 65)
     check("and says so", "target 100@106.00 -> 65" in out.text, True)
 
 
@@ -645,21 +668,21 @@ def test_partial_sale_squeezes_the_target_for_the_ira() -> None:
     at_sale = []
 
     def ira_check(contract, order):
-        at_sale.append(sum(t.order.totalQuantity for t in trades) + order.totalQuantity)
+        at_sale.append(sum(o_qty(t.order) for t in trades) + o_qty(order))
         return place(contract, order)
 
     ex.ib.placeOrder = ira_check
     out = run(ex.exit_shares(TrackedTrade("XYZ", 50.8, 49.93, account="U1"), 3))
-    check("sold", (out.ok, [o.totalQuantity for o in sent]), (True, [3]))
+    check("sold", (out.ok, [o_qty(o) for o in sent]), (True, [3]))
     check("stop 5 + target 1 + sale 3: not over the 9 held", at_sale, [9])
-    check("then both back to the 6 left", (trades[0].order.totalQuantity, tgt.order.totalQuantity), (6, 6))
+    check("then both back to the 6 left", (o_qty(trades[0].order), o_qty(tgt.order)), (6, 6))
 
     ex, trades, sent, state, run = _live_executor(4, [(4, 49.93)])
     tgt = _target_trade(4, 53.19)
     trades.append(tgt)
     out = run(ex.exit_shares(TrackedTrade("XYZ", 50.8, 49.93, account="U1"), 3))
     check("one share left: no room for both, the target goes",
-          (out.ok, tgt.orderStatus.status, trades[0].order.totalQuantity), (True, "Cancelled", 1))
+          (out.ok, tgt.orderStatus.status, o_qty(trades[0].order)), (True, "Cancelled", 1))
 
 
 def test_whole_exit_cancels_the_target_first() -> None:
@@ -725,11 +748,11 @@ def _target_driver(held: float, stops: list[tuple[float, float]], target: float 
     async def modify(t, price=None, qty=None, lmt=None):
         moved.append((t.order.orderType, price, qty, lmt))
         if lmt is not None:
-            t.order.lmtPrice = lmt
+            t.order.lmtPrice = dec(lmt)
         if price is not None:
-            t.order.auxPrice = price
+            t.order.auxPrice = dec(price)
         if qty is not None:
-            t.order.totalQuantity = qty
+            t.order.totalQuantity = dec(qty)
         return True, ""
 
     from astor.drivers.orders import OrderDesk
@@ -754,13 +777,13 @@ def test_target_command_moves_or_cancels() -> None:
 
     d, trades, moved, store, run = _target_driver(100, [(100, 98.0)], 106.0)
     out = run(d.set_target(parse_target("XYZ 105"), "run", store))
-    check("moved", (moved, trades[-1].order.lmtPrice), ([("LMT", None, None, 105.0)], 105.0))
+    check("moved", (moved, o_lmt(trades[-1].order)), ([("LMT", None, None, 105.0)], 105.0))
     check("said", "target 100@106.00 -> 105.00" in out, True)
     out = run(d.set_target(parse_target("XYZ 2r"), "run", store))
     check("R needs the trade", "aren't known to astor" in out, True)
     d.tracker.track("XYZ", 100.0, 98.0, "U1")
     run(d.set_target(parse_target("XYZ 2r"), "run", store))
-    check("2R from the original entry and stop", trades[-1].order.lmtPrice, 104.0)
+    check("2R from the original entry and stop", o_lmt(trades[-1].order), 104.0)
     out = run(d.set_target(parse_target("XYZ 100.5"), "run", store))
     check("under the market: refused", "NOT changed: target 100.50 is not above the market" in out, True)
     run(d.set_target(parse_target("XYZ none"), "run", store))
@@ -803,8 +826,8 @@ def test_whole_exit_command_drops_the_target_then_sells() -> None:
 
     async def exit_(symbol, contract, stops, order):
         from astor.drivers.orders import Outcome
-        sold.append((symbol, contract, [t.order.auxPrice for t in stops], order.totalQuantity))
-        return Outcome(True, f"SELL {order.totalQuantity:g}")
+        sold.append((symbol, contract, [o_aux(t.order) for t in stops], o_qty(order)))
+        return Outcome(True, f"SELL {o_qty(order):g}")
 
     d._in_rth, d.desk.exit, d.untrack = rth, exit_, lambda *a: False
     out = run(d.exit_position(parse_exit("XYZ"), "run", store))
@@ -832,14 +855,14 @@ def test_modify_transmits_a_bracket_child() -> None:
     import asyncio
 
     ok, _ = asyncio.run(desk._modify(t, lmt=22.42))
-    check("sent and echoed", (ok, t.order.lmtPrice), (True, 22.42))
+    check("sent and echoed", (ok, o_lmt(t.order)), (True, 22.42))
 
 
 
 def test_overnight_is_20_to_4() -> None:
     from datetime import datetime
 
-    from astor.drivers.live import is_overnight
+    from astor.drivers.orders import is_overnight
 
     at = [datetime(2026, 12, 14, h, m) for h, m in ((19, 59), (20, 0), (23, 30), (3, 59), (4, 0), (12, 0))]
     check("20:00 to 4:00, the break included", [is_overnight(t) for t in at],

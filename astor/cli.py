@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import math
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -66,6 +67,7 @@ from astor.core.setups import ALL_SETUPS, SETUPS_BY_NAME, pace_label, rev_rvol_t
 from astor.core.store import TriggerStore
 from astor.core.trade_log import trading_day
 from astor.drivers import console_io
+from astor.drivers.ibnum import num, num0, o_aux, o_lmt, o_qty
 from astor.drivers.live import _ANSI_GREEN, _ANSI_RED, LiveDriver, _accent, position_pnl
 from astor.drivers.replay import (
     ADR_SESSIONS,
@@ -893,9 +895,12 @@ async def cmd_positions(args: argparse.Namespace) -> int:
     await ib.connectAsync(args.host, args.port, clientId=args.client_id, timeout=15)
     try:
         await ib.reqPositionsAsync()
-        positions = [p for p in ib.positions() if p.position]
+        positions = [p for p in ib.positions() if num0(p.position)]
         pnls = await asyncio.gather(*(position_pnl(ib, p) for p in positions))
         orders = await ib.reqAllOpenOrdersAsync()
+        # Read before disconnecting: ib_async 3 marks every live order
+        # 'Disconnected' when the connection closes
+        statuses = {id(t): t.orderStatus.status for t in orders}
     finally:
         ib.disconnect()
 
@@ -909,7 +914,7 @@ async def cmd_positions(args: argparse.Namespace) -> int:
         print("  (none)")
     for p, _ in rows:
         print(
-            f"  {p.contract.symbol:<8} {p.position:>10,g} @ avg {p.avgCost:>10,.4f}"
+            f"  {p.contract.symbol:<8} {num0(p.position):>10,g} @ avg {num(p.avgCost):>10,.4f}"
             f"   {p.account}"
         )
 
@@ -918,16 +923,16 @@ async def cmd_positions(args: argparse.Namespace) -> int:
     if not valued:
         print("  (none)")
     for p, v in valued:
-        mkt = v.value / v.position if v.position else float("nan")
+        mkt = num0(v.value) / num0(v.position) if num0(v.position) else float("nan")
         print(
-            f"  {p.contract.symbol:<8} {v.position:>10,g} @ mkt {mkt:>10,.4f}"
-            f"   value {v.value:>12,.2f}   unreal {v.unrealizedPnL:>10,.2f}"
-            f"   day {v.dailyPnL:>10,.2f}   {p.account}"
+            f"  {p.contract.symbol:<8} {num0(v.position):>10,g} @ mkt {mkt:>10,.4f}"
+            f"   value {num0(v.value):>12,.2f}   unreal {num0(v.unrealizedPnL):>10,.2f}"
+            f"   day {num(v.dailyPnL, math.nan):>10,.2f}   {p.account}"
         )
 
     # The whole point: do the two sources agree?
     unvalued = [p for p, v in rows if v is None]
-    disagree = [(p, v) for p, v in valued if v.position != p.position]
+    disagree = [(p, v) for p, v in valued if num0(v.position) != num0(p.position)]
     print()
     if not unvalued and not disagree:
         print(f"Both sources agree: {len(positions)} open position(s).")
@@ -937,23 +942,23 @@ async def cmd_positions(args: argparse.Namespace) -> int:
             print(f"  {p.contract.symbol} ({p.account}): in reqPositions, IB sent no valuation")
         for p, v in disagree:
             print(
-                f"  {p.contract.symbol} ({p.account}): reqPositions has {p.position:,g},"
-                f" IB values {v.position:,g}"
+                f"  {p.contract.symbol} ({p.account}): reqPositions has {num0(p.position):,g},"
+                f" IB values {num0(v.position):,g}"
             )
 
     working = [
         t for t in orders
-        if t.orderStatus.status not in ("Filled", "Cancelled", "Inactive", "ApiCancelled")
+        if statuses[id(t)] not in ("Filled", "Cancelled", "Inactive", "ApiCancelled")
     ]
     print(f"\nWorking orders ({len(working)}):")
     if not working:
         print("  (none)")
     for t in sorted(working, key=lambda t: t.contract.symbol):
         o = t.order
-        price = o.auxPrice or o.lmtPrice or 0.0
+        price = o_aux(o) or o_lmt(o) or 0.0
         print(
-            f"  {t.contract.symbol:<8} {o.action:<4} {o.totalQuantity:>8,.0f} {o.orderType:<6}"
-            f" @ {price:>10,.4f}   {t.orderStatus.status:<12} {o.account}"
+            f"  {t.contract.symbol:<8} {o.action:<4} {o_qty(o):>8,.0f} {o.orderType:<6}"
+            f" @ {price:>10,.4f}   {statuses[id(t)]:<12} {o.account}"
         )
     return 0
 
@@ -1170,7 +1175,7 @@ async def cmd_live(args: argparse.Namespace) -> int:
         # session re-announcing a +1R it passed long ago. Auto-tracking
         # positions *opened during the session* is the version worth having,
         # and is not this.
-        held = sorted({p.contract.symbol for p in ib.positions() if p.position})
+        held = sorted({p.contract.symbol for p in ib.positions() if num0(p.position)})
         symbols, extra = _with_open_positions(symbols, held)
         # An alert needs its symbol watched, so the file's symbols join too.
         # Without --alerts-file, alerts.txt if there is one: a file named but

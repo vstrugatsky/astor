@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from astor.core.tracking import SellRuleTracker, TrackedTrade, TrailTracker
+from astor.drivers.ibnum import dec, o_qty
 from astor.drivers.orders import breakeven_price
 
 ET = ZoneInfo("America/New_York")
@@ -351,7 +352,7 @@ def test_opening_fill_time_walks_back_to_zero() -> None:
     from astor.drivers.live import opening_fill_time
 
     def fill(minute: int, side: str, shares: float):
-        return SimpleNamespace(time=bar_time(minute), execution=SimpleNamespace(side=side, shares=shares))
+        return SimpleNamespace(time=bar_time(minute), execution=SimpleNamespace(side=side, shares=dec(shares)))
 
     # in 10 at :00, out at :05, short 4 at :10 then 2 more at :12
     fills = [fill(0, "BOT", 10), fill(5, "SLD", 10), fill(10, "SLD", 4), fill(12, "SLD", 2)]
@@ -369,7 +370,7 @@ def _driver_holding(*held: tuple[str, str, float]):
 
     d = LiveDriver.__new__(LiveDriver)
     d.tracker, d.trailer = SellRuleTracker(), TrailTracker()
-    positions = [NS(contract=NS(symbol=s), account=a, position=n) for s, a, n in held]
+    positions = [NS(contract=NS(symbol=s), account=a, position=dec(n)) for s, a, n in held]
     d.ib = NS(positions=lambda: positions)
     return d
 
@@ -377,7 +378,7 @@ def _driver_holding(*held: tuple[str, str, float]):
 def _flat(symbol: str, account: str):
     from types import SimpleNamespace as NS
 
-    return NS(contract=NS(symbol=symbol), account=account, position=0)
+    return NS(contract=NS(symbol=symbol), account=account, position=dec(0))
 
 
 def test_flat_position_ends_its_trade() -> None:
@@ -532,7 +533,7 @@ def _executor_holding(held: float, stops: list[tuple[float, float]]):
         return trades
 
     async def positions():
-        return [NS(account="U1", contract=NS(symbol="XYZ"), position=held)]
+        return [NS(account="U1", contract=NS(symbol="XYZ"), position=dec(held))]
 
     ib = NS(reqAllOpenOrdersAsync=all_open, reqPositionsAsync=positions)
     ex = TrailExecutor(ib, True, lambda *a: None, lambda *a: None)
@@ -575,7 +576,7 @@ def _live_executor(held: float, stops: list[tuple[float, float]], fill_after_sto
         if state["stop_reads"] == 1 and fill_after_stop_read is not None:
             t = trades[fill_after_stop_read]
             t.orderStatus.status = "Filled"
-            state["held"] -= t.order.totalQuantity
+            state["held"] -= o_qty(t.order)
         return working
 
     async def positions():
@@ -591,7 +592,7 @@ def _live_executor(held: float, stops: list[tuple[float, float]], fill_after_sto
     async def modify(t, price=None, qty=None):
         if t.orderStatus.status != "Submitted":
             return False, "order already filled"
-        t.order.totalQuantity = qty
+        t.order.totalQuantity = dec(qty)
         return True, ""
 
     async def cancel(ts):
@@ -610,8 +611,8 @@ def test_partial_sale_leaves_stops_covering_only_what_is_held() -> None:
     ex, trades, sent, state, run = _live_executor(100, [(50, 97.0), (50, 98.0)])
     out = run(ex.exit_shares(TrackedTrade("XYZ", 100.0, 98.0, account="U1"), 35))
     check("sold", out.ok, True)
-    check("35 sold", [o.totalQuantity for o in sent], [35])
-    check("stops cover the 65 left", sum(t.order.totalQuantity for t in trades), 65)
+    check("35 sold", [o_qty(o) for o in sent], [35])
+    check("stops cover the 65 left", sum(o_qty(t.order) for t in trades), 65)
 
 
 def test_partial_sale_survives_a_tranche_filling_mid_way() -> None:
@@ -620,10 +621,10 @@ def test_partial_sale_survives_a_tranche_filling_mid_way() -> None:
     held -- or a later stop fill sells shares that aren't there."""
     ex, trades, sent, state, run = _live_executor(100, [(50, 97.0), (50, 98.0)], fill_after_stop_read=1)
     out = run(ex.exit_shares(TrackedTrade("XYZ", 100.0, 98.0, account="U1"), 35))
-    sold = sum(o.totalQuantity for o in sent if o.orderType != "STP")
+    sold = sum(o_qty(o) for o in sent if o.orderType != "STP")
     left = state["held"] - sold
-    covered = sum(t.order.totalQuantity for t in trades if t.orderStatus.status == "Submitted") + sum(
-        o.totalQuantity for o in sent if o.orderType == "STP"
+    covered = sum(o_qty(t.order) for t in trades if t.orderStatus.status == "Submitted") + sum(
+        o_qty(o) for o in sent if o.orderType == "STP"
     )
     check("never sells more than held", sold <= 50, True)
     check(f"stops ({covered}) cover no more than what's left ({left})", covered <= left, True)

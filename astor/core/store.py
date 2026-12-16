@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 from astor.core.types import Trigger
@@ -383,6 +384,12 @@ ORDER BY session, alert_time;
 """
 
 
+def _json_default(o: object) -> object:
+    """A Decimal (ib_async 3's numbers) as the number it is, not as text,
+    so json_extract still compares it as one; anything else as text."""
+    return float(o) if isinstance(o, Decimal) else str(o)
+
+
 class TriggerStore:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -441,7 +448,7 @@ class TriggerStore:
                 run_id,
                 mode,
                 datetime.now().astimezone().isoformat(),
-                json.dumps(params, default=str),
+                json.dumps(params, default=_json_default),
             ),
         )
         self.conn.commit()
@@ -462,7 +469,7 @@ class TriggerStore:
                 detection_ts.isoformat(),
                 trigger.level_name,
                 trigger.level_value,
-                json.dumps(trigger.extras, default=str),
+                json.dumps(trigger.extras, default=_json_default),
             ),
         )
 
@@ -495,7 +502,7 @@ class TriggerStore:
                 bar_end.isoformat() if bar_end else None,
                 price,
                 detection_ts.isoformat(),
-                json.dumps(extras, default=str),
+                json.dumps(extras, default=_json_default),
             ),
         )
 
