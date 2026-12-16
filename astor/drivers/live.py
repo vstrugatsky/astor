@@ -483,9 +483,10 @@ def _format_trail_alert(action: TrailAction, trade: TrackedTrade, outcome: Outco
     )
 
 
-def _trail_start_state(trade: TrackedTrade, closes: list[float]) -> str:
-    """Where a just-started trail stands: what it counts the giveback
-    from, and whether the next close exits already."""
+def _trail_start_state(trade: TrackedTrade, closes: list[float], trailing: bool) -> str:
+    """Where a just-started track/trail stands: what it counts the
+    giveback from, and, for trail, whether the next close exits already --
+    track sends nothing, so it never says so."""
     if trade.plan.leg("gb") is None:
         return "no giveback rule in this plan"
     if trade.opened_at is None:
@@ -500,7 +501,7 @@ def _trail_start_state(trade: TrackedTrade, closes: list[float]) -> str:
         f"({trade.gain_r(trade.peak):+.2f}R); last close {last:.2f} gave back "
         f"{given:.2f}R of {limit:.2f}R allowed"
     )
-    if round(given, 6) >= round(limit, 6):
+    if trailing and round(given, 6) >= round(limit, 6):
         state += " -- " + _accent("exits on the next close unless it recovers", _ANSI_RED)
     return state
 
@@ -518,10 +519,10 @@ def _eod_text(trade: TrackedTrade, close: time | None, verb: str) -> str:
     return text
 
 
-def _start_lines(trade: TrackedTrade, closes: list[float]) -> str:
+def _start_lines(trade: TrackedTrade, closes: list[float], trailing: bool) -> str:
     """The lines under a track/trail confirmation: where the giveback
     stands, and whether avwap is armed."""
-    lines = f"\n  {_trail_start_state(trade, closes)}"
+    lines = f"\n  {_trail_start_state(trade, closes, trailing)}"
     if trade.open_leg("avwap") is not None:
         lines += f"\n  avwap: {'armed' if trade.avwap_armed else 'waits for a close on the trade side of AVWAP'}"
     return lines
@@ -1332,7 +1333,7 @@ class LiveDriver:
             f"{trade.direction}: entry {entry:.2f} stop {stop:.2f} "
             f"{_r_text(entry, trade.r)} (1R target {trade.target_1r:.2f}){where}{how}; "
             f"{_eod_text(trade, close, 'says to sell' if trade.direction == 'long' else 'says to cover')}{_ANSI_RESET}"
-            f"{_start_lines(trade, closes)}"
+            f"{_start_lines(trade, closes, trailing=False)}"
         )
 
     async def trail(
@@ -1411,7 +1412,7 @@ class LiveDriver:
             f"{_r_text(entry, trade.r)} (1R target {trade.target_1r:.2f}) [{account}]; "
             + ("" if plan.is_default else f"{_plan_text(trade)}; ")
             + f"{_eod_text(trade, close, 'exits')}{dropped_note}{mode}{_ANSI_RESET}"
-            + _start_lines(trade, closes)
+            + _start_lines(trade, closes, trailing=True)
         )
 
     def _seed_avwap(self, scanner: Scanner, trade: TrackedTrade, closes: list[float]) -> None:

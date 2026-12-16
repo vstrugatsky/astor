@@ -88,6 +88,19 @@ def test_track_announces_exactly_what_trail_does() -> None:
     check("under 2R at the close: a notice", close1(tr, "NVDA", 104.0, late, late + timedelta(minutes=1)).kind, "eod")
 
 
+def test_only_trail_says_it_exits_on_the_next_close() -> None:
+    """Started past its giveback: trail warns it will exit on the next
+    close; track sends nothing, so it never says so (BAH, 2026-12-16)."""
+    from astor.drivers.live import _trail_start_state
+
+    tr = SellRuleTracker()
+    t = tr.track("BAH", 102.83, 103.49, opened_at=OPEN, peak=101.01)
+    closes = [101.01, 101.80]  # 1.2R back, R 0.66
+    check("trail warns", "exits on the next close" in _trail_start_state(t, closes, trailing=True), True)
+    check("track doesn't", "exits on the next close" in _trail_start_state(t, closes, trailing=False), False)
+    check("track still gives the numbers", "gave back" in _trail_start_state(t, closes, trailing=False), True)
+
+
 def test_track_sells_on_the_tiered_giveback() -> None:
     tr = SellRuleTracker()
     tr.track("NVDA", entry=100.0, stop=95.0)  # R=5
