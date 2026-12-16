@@ -455,14 +455,14 @@ def test_mute_silences_bias_alerts() -> None:
 
 
 def test_thin_names_stay_quiet() -> None:
-    """Under 50,000 shares or $5m so far: the crossing is used up unfired,
+    """Under 50,000 shares or $2m so far: the crossing is used up unfired,
     so the name coming alive later fires no backlog."""
     from types import SimpleNamespace as NS
 
     from astor.core.price_alerts import thin
 
-    check("floors", [thin(_Ind(1.0, 49_999.0, 9e6)), thin(_Ind(1.0, 60_000.0, 4.9e6)),
-                     thin(_Ind(1.0, 50_000.0, 5e6)), thin(None)], [True, True, False, False])
+    check("floors", [thin(_Ind(1.0, 49_999.0, 9e6)), thin(_Ind(1.0, 60_000.0, 1.9e6)),
+                     thin(_Ind(1.0, 50_000.0, 2e6)), thin(None)], [True, True, False, False])
     book = PriceAlertBook()
     book.add(parse_alert("XYZ > 100"), False)
     lv = _levels()

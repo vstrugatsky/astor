@@ -41,8 +41,9 @@ Nothing fires on a bar before 9:34, AVT's earliest touch: the opening
 minutes whipsaw. A crossing then isn't lost -- it fires on the first bar
 from 9:34 if it still holds.
 
-Nothing fires on a thin name either: under 50,000 shares or $5m traded
-so far today, the trader's Deepvue liquidity floors. A crossing then is
+Nothing fires on a thin name either: under 50,000 shares or $2m traded
+so far today ($5m until 2026-12-15), the trader's Deepvue liquidity
+floors. A crossing then is
 used up, not held -- the alert re-arms as usual -- so a name that comes
 alive doesn't fire a backlog all at once.
 
@@ -82,7 +83,7 @@ PRICE_BAND_ADR = 0.05
 ALERTS_FROM = time(9, 34)
 # The day's volume so far a name needs before its alerts show
 MIN_SHARES = 50_000
-MIN_DOLLARS = 5_000_000
+MIN_DOLLARS = 2_000_000  # 5_000_000 until 2026-12-15
 
 
 def _leg_ok(leg: float, adr: float, start: float) -> bool:

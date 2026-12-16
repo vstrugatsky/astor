@@ -1874,7 +1874,7 @@ def test_avt_touch_alert_needs_the_same_day_quality_as_a_trigger() -> None:
 def test_avt_with_a_bias_its_way() -> None:
     """A bias declared the setup's way ('alert AVT l') waives RVOL and the
     day's range for the touch alert and the trigger, but starts at 9:40 and
-    needs 50,000 shares and $5m traded; no bias, or the other way, keeps
+    needs 50,000 shares and $2m traded; no bias, or the other way, keeps
     the floors. Either rule passes a biased touch: a bias never costs one."""
     import dataclasses
     from types import SimpleNamespace as NS
