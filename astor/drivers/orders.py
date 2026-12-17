@@ -116,9 +116,15 @@ async def _wait_for(cond: Callable[[], bool], timeout: float = CONFIRM_TIMEOUT) 
     return True
 
 
+# Codes IBKR sends on an order that went through. 481, "Order size was
+# reduced": a bracket child resized, its one-cancels-all sibling cut to
+# match -- MRNA, 2026-12-17, the target's 481 read as a failed squeeze.
+_NOTICES = {481}
+
+
 def _errors_since(trade: Trade, n: int) -> list[str]:
     """IBKR errors recorded on `trade` after its first `n` log entries."""
-    return [f"{e.errorCode} {e.message}" for e in trade.log[n:] if e.errorCode]
+    return [f"{e.errorCode} {e.message}" for e in trade.log[n:] if e.errorCode and e.errorCode not in _NOTICES]
 
 
 def working_orders(open_trades: list[Trade], symbol: str, account: str) -> list[Trade]:
@@ -675,6 +681,8 @@ class _OrderBase:
                     err = "filled first" if filled else "cancel not confirmed" if stuck else ""
                 else:
                     ok, err = await self._modify(t, qty=q)
+                    if not ok:
+                        done.append((t, q))
                 if not ok:
                     restored = await self._uncut(done, before)
                     return Outcome(
@@ -721,7 +729,7 @@ class _OrderBase:
                 before.setdefault(t.order.orderId, t.order.totalQuantity)
                 ok, err = await self._modify(t, qty=q)
                 if not ok:
-                    restored = await self._uncut(done, before)
+                    restored = await self._uncut(done + [(t, q)], before)
                     return Outcome(
                         False,
                         f"squeeze for the sale NOT confirmed ({err or 'no answer'}); nothing sold"
@@ -808,14 +816,16 @@ class _OrderBase:
 
     async def _uncut(self, done: list[tuple[Trade, float]], before: dict[int, float]) -> bool:
         """Put the stops and targets `exit_shares` cut back to their old
-        sizes. Only stops are ever cancelled outright."""
+        sizes. Only stops are ever cancelled outright. `done` may include
+        a cut that read as failed: it can have gone through all the same,
+        so anything whose size differs from before goes back."""
         ok = True
         for t, q in done:
             size = before[t.order.orderId]
             if q == 0:
                 placed = await self._place_stop(t.contract, t.order, size, t.order.auxPrice)
                 ok &= await _wait_for(lambda p=placed: p.orderStatus.status in _WORKING)
-            else:
+            elif t.order.totalQuantity != size:
                 ok &= (await self._modify(t, qty=size))[0]
         return ok
 

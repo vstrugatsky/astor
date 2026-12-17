@@ -754,6 +754,50 @@ def test_partial_sale_to_one_share_keeps_it_protected() -> None:
     check("99 sold", [o.totalQuantity for o in sent if o.orderType != "STP"], [99])
 
 
+def test_a_481_is_not_a_failed_modify() -> None:
+    """MRNA, 2026-12-17: the target's size cut came back with 481, "Order
+    size was reduced" -- IBKR's note, not a refusal."""
+    import asyncio
+    from types import SimpleNamespace as NS
+
+    from astor.drivers.orders import TrailExecutor
+
+    t = NS(contract=NS(symbol="XYZ"), log=[], orderStatus=NS(status="Submitted"),
+           order=NS(totalQuantity=5, auxPrice=0.0, lmtPrice=284.05, transmit=False))
+
+    def place(contract, order):
+        t.log.append(NS(errorCode=481, message="Order size was reduced."))
+        t.order = order
+        return t
+
+    ex = TrailExecutor(NS(placeOrder=place), False, lambda *a: None, lambda *a: None)
+    ok, err = asyncio.run(ex._modify(t, qty=1))
+    check("went through", (ok, err), (True, ""))
+
+
+def test_undo_restores_a_cut_that_read_as_failed() -> None:
+    """A cut reported failed may have gone through: the undo puts back
+    whatever no longer has its old size -- MRNA's target was left at 1."""
+    import asyncio
+    from types import SimpleNamespace as NS
+
+    from astor.drivers.orders import TrailExecutor
+
+    stop = NS(order=NS(orderId=1, totalQuantity=5))
+    target = NS(order=NS(orderId=2, totalQuantity=1))  # cut to 1, though "failed"
+    modified = []
+
+    async def modify(t, qty=None, **k):
+        modified.append((t.order.orderId, qty))
+        t.order.totalQuantity = qty
+        return True, ""
+
+    ex = TrailExecutor(NS(), False, lambda *a: None, lambda *a: None)
+    ex._modify = modify
+    asyncio.run(ex._uncut([(stop, 3), (target, 1)], {1: 5, 2: 5}))
+    check("only the target, back to 5", modified, [(2, 5)])
+
+
 def test_plan_shares_three_ways_and_levels() -> None:
     from astor.core.exit_plan import allocate, parse_trade_command
 
