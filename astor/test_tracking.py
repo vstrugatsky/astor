@@ -798,6 +798,28 @@ def test_undo_restores_a_cut_that_read_as_failed() -> None:
     check("only the target, back to 5", modified, [(2, 5)])
 
 
+def test_a_refused_sale_records_what_ibkr_had_working() -> None:
+    from types import SimpleNamespace as NS
+
+    ex, trades, sent, state, run = _bracket_executor(5, 98.0, 106.0)
+    plain_place = ex.ib.placeOrder
+
+    def place(contract, order):
+        t = plain_place(contract, order)
+        if order.orderType != "STP":  # the sale: refused as a short
+            t.orderStatus.status, t.isDone = "Inactive", lambda: True
+            t.log.append(NS(errorCode=201, message="CANNOT SHORT THIS ASSET."))
+        return t
+
+    ex.ib.placeOrder = place
+    out = run(ex.exit_shares(TrackedTrade("XYZ", 100.0, 98.0, account="U1"), 2))
+    check("refused", out.ok, False)
+    check("held recorded", out.extras["held_at_refusal"], 5)
+    check("the working sells recorded", len(out.extras["working_at_refusal"]), 2)
+    check("and shown", "IBKR had working:" in out.text, True)
+    check("stop back to 5", trades[0].order.totalQuantity, 5)
+
+
 def test_plan_shares_three_ways_and_levels() -> None:
     from astor.core.exit_plan import allocate, parse_trade_command
 

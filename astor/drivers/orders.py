@@ -782,13 +782,25 @@ class _OrderBase:
                 "stop already cut -- CHECK THE POSITION",
                 extras,
             )
-        # Refused: the stops go back to covering the whole position
+        # Refused: the stops go back to covering the whole position. What
+        # IBKR had working at the refusal is kept first: MRNA, 2026-12-17,
+        # the IRA refused stop 2 + target 1 + sale 2 on 5 held as a short,
+        # though 4 + 1 + 2 on 7 went through, and the rule isn't known yet.
         errors = _errors_since(sale, 0)
+        try:
+            seen = working_orders(
+                await self.ib.reqAllOpenOrdersAsync(), trade.symbol, trade.account or ""
+            )
+            extras["working_at_refusal"] = [_describe_one(t.order) for t in seen if t.order.action == action]
+            extras["held_at_refusal"] = await self._position_size(trade)
+        except Exception as e:  # a diagnostic: never in the way of the undo
+            extras["working_at_refusal"] = f"not read: {e}"
         restored = await self._uncut(done, before)
         return Outcome(
             False,
             f"sale REFUSED ({'; '.join(errors) or sale.orderStatus.status}); "
-            + ("stops restored" if restored else "stops NOT restored -- CHECK THE POSITION"),
+            + ("stops restored" if restored else "stops NOT restored -- CHECK THE POSITION")
+            + (f"; IBKR had working: {', '.join(w)}" if isinstance(w := extras["working_at_refusal"], list) else ""),
             extras,
         )
 
