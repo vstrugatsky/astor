@@ -32,9 +32,10 @@ from ib_async import (
     Trade,
 )
 
+from astor.core import checklist as tm
 from astor.core.commissions import shares_for_risk, trade_risk
 from astor.core.exit_plan import ExitPlan, allocate
-from astor.core.indicators import compute_rvol
+from astor.core.indicators import SessionIndicators, compute_rvol
 from astor.core.order_entry import (
     ACCOUNT_SUFFIX,
     ADAPTIVE,
@@ -149,6 +150,11 @@ RETIRED_ENTRY_PCT = 1.0
 # it if more -- is taken as moved to breakeven, and gives no R. AVT's
 # tightest stops, 0.06 ADR, are about 0.09% on a quiet stock.
 BREAKEVEN_MARGIN_PCT = 0.05
+
+# How long a checklist's fetched snapshot of a symbol not on the watchlist
+# -- an ETF, mostly -- is reused: one request, then a minute of instant
+# checks, without taking one of the live-bar slots.
+SNAPSHOT_TTL_SECONDS = 60.0
 
 # Notifications bypass auto_grade entirely (2026-09-02, "for now" -- not a
 # permanent call) and use a flat time cutoff instead. grade_trigger
@@ -903,6 +909,10 @@ class LiveDriver:
         self._spreads: dict[str, asyncio.Task] = {}  # symbol -> quote in flight
         # What IBKR can lend, for shorts -- see start_background
         self.shortable = ShortableList()
+        # The checklist's ticker -> ETF map, universe.txt's second column
+        self.universe_path: Path = Path("universe.txt")
+        self.etfs: dict[str, str] = {}
+        self._snapshots: dict[str, tuple[float, tm.Snapshot]] = {}
         self._background: set[asyncio.Task] = set()
         # `mute`: setup, price and bias alerts print without the bell. track, trail and
         # order notices always ring -- they are about money already in.
@@ -1650,6 +1660,109 @@ class LiveDriver:
 
     def _held(self, symbol: str, account: str) -> float:
         return sum(p.position for p in held_positions(self.ib, symbol) if p.account == account)
+
+    # -- Trader's Mate: the checklist --------------------------------------
+
+    def load_etfs(self, path: Path) -> None:
+        self.universe_path = path
+        self.etfs = tm.read_etfs(path)
+
+    def etf_warning(self, symbols: list[str]) -> str | None:
+        """One line naming the symbols with no ETF -- at startup and on an
+        add, which go ahead regardless."""
+        missing = [s for s in symbols if s not in self.etfs and s not in self.etfs.values()]
+        if not missing:
+            return None
+        return _accent(
+            f"no ETF for {', '.join(missing)} -- the checklist judges "
+            f"{'it' if len(missing) == 1 else 'them'} alone; 'etf SYM ETF' to set one (QQQ, SPY, IWM ...)",
+            _ANSI_RED,
+        )
+
+    async def set_etf(self, symbol: str, etf: str) -> str:
+        if not (tm.valid_symbol(symbol) and tm.valid_symbol(etf)):
+            return "Usage: etf SYM ETF  (e.g. 'etf NVDA SMH')"
+        if etf not in await self._ref.qualify([etf]):
+            return f"IBKR doesn't know {etf} -- not set."
+        text = self.universe_path.read_text(encoding="utf-8") if self.universe_path.exists() else ""
+        self.universe_path.write_text(tm.set_etf(text, symbol, etf), encoding="utf-8")
+        was = self.etfs.get(symbol)
+        self.etfs[symbol] = etf
+        return f"{symbol} -> {etf}" + (f" (was {was})" if was and was != etf else "") + f", saved in {self.universe_path}"
+
+    async def _snapshot(self, scanner: Scanner, symbol: str) -> tm.Snapshot | None:
+        """What `symbol` is judged from: the scanner's own data when it's on
+        the watchlist, else fetched -- its daily closes (cached nightly by
+        warm-cache) and today's 1-min bars so far -- and kept a minute."""
+        levels = scanner.levels.get(symbol)
+        if levels is not None and (symbol in self._subs or symbol in self._pending):
+            ind = scanner.indicators.get(symbol)
+            return self._snap(symbol, levels, ind)
+        cached = self._snapshots.get(symbol)
+        now = asyncio.get_running_loop().time()
+        if cached is not None and now - cached[0] < SNAPSHOT_TTL_SECONDS:
+            return cached[1]
+        contracts = await self._ref.qualify([symbol])
+        if symbol not in contracts:
+            return None
+        levels = (await self._ref.fetch_levels([symbol])).get(symbol)
+        ind = None
+        open_dt = datetime.combine(self.session, RTH_OPEN, tzinfo=ET)
+        elapsed = int((datetime.now(ET) - open_dt).total_seconds())
+        if elapsed > 0:
+            async with self._ref.sem:
+                bars = await self.ib.reqHistoricalDataAsync(
+                    contracts[symbol], endDateTime="", durationStr=f"{elapsed} S",
+                    barSizeSetting=self.bar_size, whatToShow="TRADES", useRTH=True,
+                    formatDate=1, timeout=BACKFILL_TIMEOUT,
+                )
+            for b in bars or []:
+                ev = self._to_bar_event(symbol, b)
+                if ev is None or ev.volume <= 0:  # IBKR's padding, as the scanner drops it
+                    continue
+                ind = ind or SessionIndicators(symbol)
+                ind.update(ev)
+        snap = self._snap(symbol, levels, ind)
+        self._snapshots[symbol] = (now, snap)
+        return snap
+
+    @staticmethod
+    def _snap(symbol: str, levels, ind: SessionIndicators | None) -> tm.Snapshot:
+        price = ind.last_close if ind is not None and ind.last_close is not None else (
+            levels.prev_close if levels is not None and levels.prev_close else None
+        )
+        return tm.Snapshot(
+            symbol, price,
+            ind.session_open if ind is not None else None,
+            ind.avwap if ind is not None else None,
+            levels.closes if levels is not None else (),
+        )
+
+    async def checklist(self, scanner: Scanner, symbol: str, direction: str) -> tm.Checklist | str:
+        snap = await self._snapshot(scanner, symbol)
+        if snap is None or snap.price is None:
+            return f"IBKR has no price for {symbol} -- no checklist."
+        etf = self.etfs.get(symbol)
+        if etf is None:
+            return tm.build(direction, snap, etf_problem=f"no ETF for {symbol} -- 'etf {symbol} ETF' to set one")
+        if etf == symbol:
+            return tm.build(direction, snap)
+        etf_snap = await self._snapshot(scanner, etf)
+        if etf_snap is None or etf_snap.price is None:
+            return tm.build(direction, snap, etf, etf_problem=f"no data for {etf} -- judged {symbol} alone")
+        return tm.build(direction, snap, etf, etf_snap)
+
+    def record_checklist(
+        self, store: TriggerStore, run_id: str, c: tm.Checklist, source: str, sent: bool | None,
+    ) -> None:
+        """Kept for later: did the trades entered on low scores do worse?
+        `sent` is whether the entry went (None for a plain `check`)."""
+        now = datetime.now(ET)
+        store.record_alert(
+            run_id, "checklist", c.symbol, c.direction, now, c.price or 0.0, now,
+            tm.record(c) | {"source": source, "sent": sent},
+        )
+        store.commit()
 
     def _account_for(self, token: str | None, symbol: str, open_trades: list[Trade]) -> str:
         """The account a stop/cancel/exit is about: the one named, else the
