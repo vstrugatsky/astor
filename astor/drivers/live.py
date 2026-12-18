@@ -32,9 +32,10 @@ from ib_async import (
     Trade,
 )
 
+from astor.core import checklist as tm
 from astor.core.commissions import shares_for_risk, trade_risk
 from astor.core.exit_plan import ExitPlan, allocate
-from astor.core.indicators import compute_rvol
+from astor.core.indicators import SessionIndicators, compute_rvol
 from astor.core.order_entry import (
     ACCOUNT_SUFFIX,
     ADAPTIVE,
@@ -126,6 +127,21 @@ ACTIVATION_PACE_SECONDS = 0.75
 # REQUEST_TIMEOUT. A backfill that's going to fail should fail fast, not eat
 # most of a second per symbol out of an already-paced activation batch.
 BACKFILL_TIMEOUT = 15.0
+
+# An untracked trade's levels carry over to a later track/trail while IBKR's
+# average cost is within this percent of its entry: the same position, give
+# or take commissions (BAH: fill 102.83, average cost 102.82).
+RETIRED_ENTRY_PCT = 1.0
+
+# A stop read from IBKR this close to entry -- two ticks, or this percent of
+# it if more -- is taken as moved to breakeven, and gives no R. AVT's
+# tightest stops, 0.06 ADR, are about 0.09% on a quiet stock.
+BREAKEVEN_MARGIN_PCT = 0.05
+
+# How long a checklist's fetched snapshot of a symbol not on the watchlist
+# -- an ETF, mostly -- is reused: one request, then a minute of instant
+# checks, without taking one of the live-bar slots.
+SNAPSHOT_TTL_SECONDS = 60.0
 
 # Notifications bypass auto_grade entirely (2026-09-02, "for now" -- not a
 # permanent call) and use a flat time cutoff instead. grade_trigger
@@ -460,9 +476,10 @@ def _format_trail_alert(action: TrailAction, trade: TrackedTrade, outcome: Outco
     )
 
 
-def _trail_start_state(trade: TrackedTrade, closes: list[float]) -> str:
-    """Where a just-started trail stands: what it counts the giveback
-    from, and whether the next close exits already."""
+def _trail_start_state(trade: TrackedTrade, closes: list[float], trailing: bool) -> str:
+    """Where a just-started track/trail stands: what it counts the
+    giveback from, and, for trail, whether the next close exits already --
+    track sends nothing, so it never says so."""
     if trade.plan.leg("gb") is None:
         return "no giveback rule in this plan"
     if trade.opened_at is None:
@@ -477,7 +494,7 @@ def _trail_start_state(trade: TrackedTrade, closes: list[float]) -> str:
         f"({trade.gain_r(trade.peak):+.2f}R); last close {last:.2f} gave back "
         f"{given:.2f}R of {limit:.2f}R allowed"
     )
-    if round(given, 6) >= round(limit, 6):
+    if trailing and round(given, 6) >= round(limit, 6):
         state += " -- " + _accent("exits on the next close unless it recovers", _ANSI_RED)
     return state
 
@@ -495,10 +512,10 @@ def _eod_text(trade: TrackedTrade, close: time | None, verb: str) -> str:
     return text
 
 
-def _start_lines(trade: TrackedTrade, closes: list[float]) -> str:
+def _start_lines(trade: TrackedTrade, closes: list[float], trailing: bool) -> str:
     """The lines under a track/trail confirmation: where the giveback
     stands, and whether avwap is armed."""
-    lines = f"\n  {_trail_start_state(trade, closes)}"
+    lines = f"\n  {_trail_start_state(trade, closes, trailing)}"
     if trade.open_leg("avwap") is not None:
         lines += f"\n  avwap: {'armed' if trade.avwap_armed else 'waits for a close on the trade side of AVWAP'}"
     return lines
@@ -858,6 +875,12 @@ class LiveDriver:
         self._last_bar_start: dict[str, datetime] = {}
         self.tracker = SellRuleTracker()
         self.trailer = TrailTracker()
+        # Trades untracked or untrailed this session, by (symbol, account):
+        # their entry and original stop outlive the command, so a later
+        # track/trail of the same position still has its R. IBKR's stop
+        # can't stand in once it's at breakeven -- BAH, 2026-12-16, trail
+        # moved it there, track read it back as R 0.01.
+        self._retired: dict[tuple[str, str | None], TrackedTrade] = {}
         self.executor = TrailExecutor(
             ib, dry_run_trail, _print_trail_notice,
             lambda sym, shares, price: _print_fill_notice(sym, shares, price, "trail exit"),
@@ -874,6 +897,10 @@ class LiveDriver:
         self._spreads: dict[str, asyncio.Task] = {}  # symbol -> quote in flight
         # What IBKR can lend, for shorts -- see start_background
         self.shortable = ShortableList()
+        # The checklist's ticker -> ETF map, universe.txt's second column
+        self.universe_path: Path = Path("universe.txt")
+        self.etfs: dict[str, str] = {}
+        self._snapshots: dict[str, tuple[float, tm.Snapshot]] = {}
         self._background: set[asyncio.Task] = set()
         # `mute`: setup, price and bias alerts print without the bell. track, trail and
         # order notices always ring -- they are about money already in.
@@ -1160,7 +1187,23 @@ class LiveDriver:
             ]
             if len(trades) == 1:
                 return trades[0]
-        return None
+        return self._retired_trade(symbol, account)
+
+    def _retired_trade(self, symbol: str, account: str | None) -> TrackedTrade | None:
+        """An untracked/untrailed trade whose position is still the one
+        held: same side, entry within RETIRED_ENTRY_PCT of IBKR's average
+        cost. A position closed and opened again since has its own R."""
+        found = [t for (sym, acct), t in self._retired.items()
+                 if sym == symbol and (account is None or acct in (account, None))]
+        if len(found) != 1:
+            return None
+        t = found[0]
+        held = [p for p in held_positions(self.ib, symbol) if p.account == (account or t.account)]
+        if len(held) != 1 or (held[0].position > 0) != (t.direction == "long"):
+            return None
+        if abs(num0(held[0].avgCost) - t.entry) > RETIRED_ENTRY_PCT / 100 * t.entry:
+            return None
+        return t
 
     async def _open_trade(
         self,
@@ -1209,6 +1252,16 @@ class LiveDriver:
                         f"'{verb} {symbol} ENTRY STOP'."
                     )
                 entry, stop, account = resolved
+                # A stop moved to breakeven, or past it, carries no R: the
+                # original is gone from IBKR.
+                long = self._held(symbol, account) > 0
+                margin = max(2 * (0.01 if entry >= 1.0 else 0.0001), BREAKEVEN_MARGIN_PCT / 100 * entry)
+                if (stop - entry if long else entry - stop) > -margin:
+                    return (
+                        f"{symbol}'s stop at IBKR ({stop:.2f}) is at or past entry {entry:.2f} "
+                        f"-- moved to breakeven or beyond, so it gives no R. Give the original "
+                        f"risk: '{verb} {symbol} ENTRY STOP'."
+                    )
 
         if symbol not in self._subs and symbol not in self._pending:
             results = await self.add_symbols(scanner, [symbol], run_id, store)
@@ -1278,7 +1331,7 @@ class LiveDriver:
             f"{trade.direction}: entry {entry:.2f} stop {stop:.2f} "
             f"{_r_text(entry, trade.r)} (1R target {trade.target_1r:.2f}){where}{how}; "
             f"{_eod_text(trade, close, 'says to sell' if trade.direction == 'long' else 'says to cover')}{_ANSI_RESET}"
-            f"{_start_lines(trade, closes)}"
+            f"{_start_lines(trade, closes, trailing=False)}"
         )
 
     async def trail(
@@ -1357,7 +1410,7 @@ class LiveDriver:
             f"{_r_text(entry, trade.r)} (1R target {trade.target_1r:.2f}) [{account}]; "
             + ("" if plan.is_default else f"{_plan_text(trade)}; ")
             + f"{_eod_text(trade, close, 'exits')}{dropped_note}{mode}{_ANSI_RESET}"
-            + _start_lines(trade, closes)
+            + _start_lines(trade, closes, trailing=True)
         )
 
     def _seed_avwap(self, scanner: Scanner, trade: TrackedTrade, closes: list[float]) -> None:
@@ -1423,13 +1476,18 @@ class LiveDriver:
         """Stop `track` and `trail` alike, in `account` or in every account
         -- the position goes back to the trader's hands. Orders already at
         IBKR stay as they are. Returns the trades dropped."""
-        return self.tracker.untrack(symbol, account) + self.trailer.untrack(symbol, account)
+        return self._retire(self.tracker.untrack(symbol, account) + self.trailer.untrack(symbol, account))
 
     def untrail(self, symbol: str, account: str | None = None) -> list[TrackedTrade]:
         """Stop `trail` only, in `account` or in every account: no more
         orders from it. A `track` is left alone, and so are the orders
         already at IBKR. Returns the trades dropped."""
-        return self.trailer.untrack(symbol, account)
+        return self._retire(self.trailer.untrack(symbol, account))
+
+    def _retire(self, dropped: list[TrackedTrade]) -> list[TrackedTrade]:
+        for t in dropped:
+            self._retired[(t.symbol, t.account)] = t
+        return dropped
 
     async def _act_on_trail_in_order(
         self, actions: list[TrailAction], run_id: str, store: TriggerStore
@@ -1590,6 +1648,109 @@ class LiveDriver:
 
     def _held(self, symbol: str, account: str) -> float:
         return sum(num0(p.position) for p in held_positions(self.ib, symbol) if p.account == account)
+
+    # -- Trader's Mate: the checklist --------------------------------------
+
+    def load_etfs(self, path: Path) -> None:
+        self.universe_path = path
+        self.etfs = tm.read_etfs(path)
+
+    def etf_warning(self, symbols: list[str]) -> str | None:
+        """One line naming the symbols with no ETF -- at startup and on an
+        add, which go ahead regardless."""
+        missing = [s for s in symbols if s not in self.etfs and s not in self.etfs.values()]
+        if not missing:
+            return None
+        return _accent(
+            f"no ETF for {', '.join(missing)} -- the checklist judges "
+            f"{'it' if len(missing) == 1 else 'them'} alone; 'etf SYM ETF' to set one (QQQ, SPY, IWM ...)",
+            _ANSI_RED,
+        )
+
+    async def set_etf(self, symbol: str, etf: str) -> str:
+        if not (tm.valid_symbol(symbol) and tm.valid_symbol(etf)):
+            return "Usage: etf SYM ETF  (e.g. 'etf NVDA SMH')"
+        if etf not in await self._ref.qualify([etf]):
+            return f"IBKR doesn't know {etf} -- not set."
+        text = self.universe_path.read_text(encoding="utf-8") if self.universe_path.exists() else ""
+        self.universe_path.write_text(tm.set_etf(text, symbol, etf), encoding="utf-8")
+        was = self.etfs.get(symbol)
+        self.etfs[symbol] = etf
+        return f"{symbol} -> {etf}" + (f" (was {was})" if was and was != etf else "") + f", saved in {self.universe_path}"
+
+    async def _snapshot(self, scanner: Scanner, symbol: str) -> tm.Snapshot | None:
+        """What `symbol` is judged from: the scanner's own data when it's on
+        the watchlist, else fetched -- its daily closes (cached nightly by
+        warm-cache) and today's 1-min bars so far -- and kept a minute."""
+        levels = scanner.levels.get(symbol)
+        if levels is not None and (symbol in self._subs or symbol in self._pending):
+            ind = scanner.indicators.get(symbol)
+            return self._snap(symbol, levels, ind)
+        cached = self._snapshots.get(symbol)
+        now = asyncio.get_running_loop().time()
+        if cached is not None and now - cached[0] < SNAPSHOT_TTL_SECONDS:
+            return cached[1]
+        contracts = await self._ref.qualify([symbol])
+        if symbol not in contracts:
+            return None
+        levels = (await self._ref.fetch_levels([symbol])).get(symbol)
+        ind = None
+        open_dt = datetime.combine(self.session, RTH_OPEN, tzinfo=ET)
+        elapsed = int((datetime.now(ET) - open_dt).total_seconds())
+        if elapsed > 0:
+            async with self._ref.sem:
+                bars = await self.ib.reqHistoricalDataAsync(
+                    contracts[symbol], endDateTime="", durationStr=f"{elapsed} S",
+                    barSizeSetting=self.bar_size, whatToShow="TRADES", useRTH=True,
+                    formatDate=1, timeout=BACKFILL_TIMEOUT,
+                )
+            for b in bars or []:
+                ev = self._to_bar_event(symbol, b)
+                if ev is None or ev.volume <= 0:  # IBKR's padding, as the scanner drops it
+                    continue
+                ind = ind or SessionIndicators(symbol)
+                ind.update(ev)
+        snap = self._snap(symbol, levels, ind)
+        self._snapshots[symbol] = (now, snap)
+        return snap
+
+    @staticmethod
+    def _snap(symbol: str, levels, ind: SessionIndicators | None) -> tm.Snapshot:
+        price = ind.last_close if ind is not None and ind.last_close is not None else (
+            levels.prev_close if levels is not None and levels.prev_close else None
+        )
+        return tm.Snapshot(
+            symbol, price,
+            ind.session_open if ind is not None else None,
+            ind.avwap if ind is not None else None,
+            levels.closes if levels is not None else (),
+        )
+
+    async def checklist(self, scanner: Scanner, symbol: str, direction: str) -> tm.Checklist | str:
+        snap = await self._snapshot(scanner, symbol)
+        if snap is None or snap.price is None:
+            return f"IBKR has no price for {symbol} -- no checklist."
+        etf = self.etfs.get(symbol)
+        if etf is None:
+            return tm.build(direction, snap, etf_problem=f"no ETF for {symbol} -- 'etf {symbol} ETF' to set one")
+        if etf == symbol:
+            return tm.build(direction, snap)
+        etf_snap = await self._snapshot(scanner, etf)
+        if etf_snap is None or etf_snap.price is None:
+            return tm.build(direction, snap, etf, etf_problem=f"no data for {etf} -- judged {symbol} alone")
+        return tm.build(direction, snap, etf, etf_snap)
+
+    def record_checklist(
+        self, store: TriggerStore, run_id: str, c: tm.Checklist, source: str, sent: bool | None,
+    ) -> None:
+        """Kept for later: did the trades entered on low scores do worse?
+        `sent` is whether the entry went (None for a plain `check`)."""
+        now = datetime.now(ET)
+        store.record_alert(
+            run_id, "checklist", c.symbol, c.direction, now, c.price or 0.0, now,
+            tm.record(c) | {"source": source, "sent": sent},
+        )
+        store.commit()
 
     def _account_for(self, token: str | None, symbol: str, open_trades: list[Trade]) -> str:
         """The account a stop/cancel/exit is about: the one named, else the
@@ -2051,6 +2212,14 @@ class LiveDriver:
                 dropped = await self.desk.drop_targets(sym, account, exit_side)
                 if dropped is not None and not dropped.ok:
                     return _order_line(sym, dropped)
+                # The stop the target took with it was placed again as a
+                # new order: the split works from that one.
+                if dropped is not None and not self.desk.dry_run:
+                    stops = protective_stops(
+                        working_orders(await self.ib.reqAllOpenOrdersAsync(), sym, account), exit_side
+                    )
+                    if not stops:
+                        return _order_line(sym, dropped) + f"; no stop left -- 'stop {sym} PRICE' to set one"
         outcome = await self.desk.set_stops(contract, account, exit_side, stops, tranches)
         if dropped is not None:
             outcome.text = f"{dropped.text} (a split stop retires it); {outcome.text}"
@@ -2097,7 +2266,14 @@ class LiveDriver:
             return why
         direction = "long" if long else "short"
         if req.cancel:
-            outcome = await self.desk.cancel(targets)
+            if not held:
+                # One-cancels-all at IBKR, a cancel included: the entry's
+                # stop would go with the target, and the entry fill naked.
+                return (f"A pending entry's target can't go alone -- IBKR cancels its stop with it."
+                        f" 'cancel {sym}' and enter again without a target.")
+            outcome = await self.desk.drop_targets(sym, account, "SELL" if long else "BUY")
+            if outcome is None:
+                return f"{sym} has no target."
             price = 0.0
         else:
             price = req.price

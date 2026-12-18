@@ -241,6 +241,7 @@ def _entry_driver(market: float, bid: float, ask: float, in_rth: bool = True):
     from astor.drivers.shortable import ShortableList
 
     d = LiveDriver.__new__(LiveDriver)
+    d._retired = {}
     d.ib = NS(managedAccounts=lambda: ["U1234566", "U7654329"], positions=lambda *a: [])
     d.shortable = ShortableList()
     d.max_loss = 100.0
@@ -309,6 +310,7 @@ def test_stop_to_breakeven() -> None:
     # Long 12 NOC at 536.52, stops 4@542.62 (past breakeven) and 8@529.00
     ex, _ = _executor_holding(12, [(4, 542.62), (8, 529.0)])
     d = LiveDriver.__new__(LiveDriver)
+    d._retired = {}
     d.tracker, d.trailer, d.executor, d.desk = SellRuleTracker(), TrailTracker(), ex, NS(dry_run=True)
     d.ib = NS(positions=lambda *a: [NS(contract=NS(symbol="XYZ"), account="U1", position=dec(12), avgCost=dec(536.6033))])
     store = NS(record_alert=lambda *a, **k: None, commit=lambda: None)
@@ -337,6 +339,7 @@ def test_exit_part_of_the_position() -> None:
     ex.ib.managedAccounts = lambda: ["U1"]
     ex.ib.positions = lambda *a: [NS(contract=NS(symbol="XYZ"), account="U1", position=state["held"])]
     d = LiveDriver.__new__(LiveDriver)
+    d._retired = {}
     d.ib, d.desk = ex.ib, ex
     d.tracker, d.trailer = SellRuleTracker(), TrailTracker()
     d.trailer.track("XYZ", 100.0, 98.0, "U1")
@@ -500,6 +503,7 @@ def test_pause_and_resume() -> None:
     raises("and tickers", _pause_args, ["rev-l"], False)
 
     d = LiveDriver.__new__(LiveDriver)
+    d._retired = {}
     d.paused = set()
     d.pause(["REV-L"], ["LBRT", "KALU"])
     check("paused", (d.is_paused("REV-L", "LBRT"), d.is_paused("REV-S", "LBRT"), d.is_paused("REV-L", "OII")),
@@ -767,6 +771,7 @@ def _target_driver(held: float, stops: list[tuple[float, float]], target: float 
     desk = OrderDesk(ex.ib, False, lambda *a: None, lambda *a: None)
     desk._modify, desk._cancel, desk._report_fill = modify, ex._cancel, ex._report_fill
     d = LiveDriver.__new__(LiveDriver)
+    d._retired = {}
     d.ib, d.desk, d.executor = ex.ib, desk, ex
     d.tracker, d.trailer = SellRuleTracker(), TrailTracker()
 

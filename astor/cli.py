@@ -49,6 +49,8 @@ from pathlib import Path
 
 from ib_async import IB
 
+from astor.core.checklist import lines as checklist_lines
+from astor.core.checklist import valid_symbol
 from astor.core.exit_plan import parse_trade_command
 from astor.core.indicators import SessionIndicators, compute_interval_rvol, compute_rvol
 from astor.core.order_entry import (
@@ -1202,6 +1204,11 @@ async def cmd_live(args: argparse.Namespace) -> int:
             results = await driver.add_symbols(scanner, symbols, run_id, store)
             for sym, status in results.items():
                 logger.info("%s: %s", sym, status)
+        # The checklist's ETFs: a symbol without one is warned about, not
+        # held back.
+        driver.load_etfs(Path(args.universe_file))
+        if warning := driver.etf_warning(symbols):
+            print(warning)
         for spec in alert_specs:
             print(f"  {driver.add_price_alert(scanner, spec)}")
 
@@ -1234,6 +1241,7 @@ _CONSOLE_COMMANDS = (
     "'alert SYM > P|avwap|ma50', 'alert SYM < ...', 'alert SYM g2r|r2g', 'alert SYM l|s' (a bias: "
     "avwap, r2g/g2r and reversal alerts its way), 'alert AAPL s, < 345' (on a 1-min close crossing; "
     "re-arms; this session only), 'alerts', 'unalert SYM [> P ...]', "
+    "'check SYM l|s' (the entry checklist, also shown before buy/sell), 'etf SYM ETF' (the checklist's ETF), "
     "'list', 'quit'.\n"
     "Orders ([ACCOUNT] = ira/reg/ID): "
     "'buy|sell SYM [ACCOUNT] [QTY] stop P [when P] [lim P] [urgent] [mkt] [loss $] [tgt 2r|P|none]' "
@@ -1290,6 +1298,23 @@ def _pause_args(words: list[str], resume: bool) -> tuple[list[str] | None, list[
     if not symbols:
         raise CommandError(usage)
     return setups, symbols
+
+
+async def _show_checklist(driver: LiveDriver, scanner: Scanner, symbol: str, direction: str):
+    """Print the checklist; it, or None when there's none to show. Never
+    in the way of an entry: a failure to build it is a line, not a stop."""
+    try:
+        checked = await driver.checklist(scanner, symbol, direction)
+    except Exception as e:
+        logger.exception("checklist for %s failed", symbol)
+        print(f"  checklist unavailable: {e}")
+        return None
+    if isinstance(checked, str):
+        print(f"  {checked}")
+        return None
+    for line in checklist_lines(checked):
+        print(f"  {line}")
+    return checked
 
 
 async def _confirm(loop) -> bool:
@@ -1351,7 +1376,11 @@ async def _live_console(
                     print(f"  {ticket}")
                     continue
                 print(f"  {ticket.summary}")
-                if not await _confirm(loop):
+                checked = await _show_checklist(driver, scanner, req.symbol, req.direction)
+                sent = await _confirm(loop)
+                if checked is not None:
+                    driver.record_checklist(store, run_id, checked, cmd, sent)
+                if not sent:
                     print("  not sent")
                     continue
                 print(f"  {await driver.send_entry(ticket, scanner, run_id, store)}")
@@ -1395,6 +1424,9 @@ async def _live_console(
             results = await driver.add_symbols(scanner, symbols, run_id, store) if symbols else {}
             for sym, status in results.items():
                 print(f"  {sym}: {status}")
+            added = [sym for sym, status in results.items() if status != "failed"]
+            if warning := driver.etf_warning(added):
+                print(f"  {warning}")
             # After the add: a bias seeds from the day so far, backfilled
             if specs and results.get(specs[0].symbol) != "failed":
                 for spec in specs:
@@ -1451,6 +1483,23 @@ async def _live_console(
                 # the rule had already fired its exit: untrailing can't recall it
                 if any(t.state == "done" for t in removed):
                     print(f"  {sym}: trail had already sent its exit -- check the position")
+        elif cmd == "check":
+            words = rest.split()
+            side = {"l": "long", "long": "long", "s": "short", "short": "short"}.get(
+                words[1].lower() if len(words) == 2 else ""
+            )
+            if side is None or not valid_symbol(words[0]):
+                print("  Usage: check SYM l|s  (e.g. 'check NVDA l')")
+                continue
+            checked = await _show_checklist(driver, scanner, words[0].upper(), side)
+            if checked is not None:
+                driver.record_checklist(store, run_id, checked, "check", None)
+        elif cmd == "etf":
+            words = rest.split()
+            if len(words) != 2:
+                print("  Usage: etf SYM ETF  (e.g. 'etf NVDA SMH')")
+                continue
+            print(f"  {await driver.set_etf(words[0].upper(), words[1].upper())}")
         elif cmd == "alert":
             try:
                 specs = parse_alerts(rest)
@@ -1972,6 +2021,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cap enforced by the add/remove console (0 = no cap)",
     )
     lv.add_argument("--db", default="data/astor.db")
+    lv.add_argument(
+        "--universe-file", default="universe.txt",
+        help="Where the checklist's ETFs live: a second column, 'NVDA SMH'; 'etf SYM ETF' writes it",
+    )
     lv.add_argument("--cache-dir", default="data/bars")
     lv.add_argument("--host", default="127.0.0.1")
     lv.add_argument("--port", type=int, default=4001)

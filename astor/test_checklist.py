@@ -1,0 +1,156 @@
+"""Trader's Mate's checklist: the four items, the score, the ETF column.
+
+Run: python -m astor.test_checklist
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace as NS
+
+from astor.core import checklist as tm
+
+
+def check(label: str, got, want) -> None:
+    assert got == want, f"{label}: expected {want}, got {got}"
+
+
+# 199 closes at 100: both MAs land at (100 * (n-1) + price) / n
+FLAT = [100.0] * 199
+
+
+def _oks(items):
+    return [i.ok for i in items]
+
+
+def test_long_passes_above_everything() -> None:
+    snap = tm.Snapshot("NVDA", 110.0, session_open=105.0, avwap=108.0, closes=FLAT)
+    check("all four", _oks(tm.evaluate(snap, "long")), [True, True, True, True])
+    check("a short fails them all", _oks(tm.evaluate(snap, "short")), [False, False, False, False])
+
+
+def test_short_mirrors_long() -> None:
+    snap = tm.Snapshot("ANT", 90.0, session_open=95.0, avwap=92.0, closes=FLAT)
+    check("all four, reversed", _oks(tm.evaluate(snap, "short")), [True, True, True, True])
+
+
+def test_level_with_it_is_not_past_it() -> None:
+    snap = tm.Snapshot("X", 100.0, session_open=100.0, avwap=100.0, closes=FLAT)
+    check("long: none pass", _oks(tm.evaluate(snap, "long")), [False, False, False, False])
+    check("short: none pass", _oks(tm.evaluate(snap, "short")), [False, False, False, False])
+
+
+def test_ma_includes_todays_price_like_the_alerts() -> None:
+    check("ma50", tm.moving_average(FLAT, 50, 150.0), (100 * 49 + 150) / 50)
+    check("ma200 needs 199 prior closes", tm.moving_average(FLAT[:198], 200, 150.0), None)
+
+
+def test_before_the_open_and_a_short_history_are_na() -> None:
+    snap = tm.Snapshot("NEW", 110.0, closes=[100.0] * 60)  # no open/AVWAP; 60 closes
+    items = tm.evaluate(snap, "long")
+    check("open, avwap, 200ma n/a; 50ma judged", _oks(items), [None, None, True, None])
+    c = tm.build("long", snap)
+    check("score counts what was judged", (c.passed, c.judged), (1, 1))
+
+
+def test_score_over_ticker_and_etf() -> None:
+    nvda = tm.Snapshot("NVDA", 110.0, session_open=105.0, avwap=108.0, closes=FLAT)
+    smh = tm.Snapshot("SMH", 99.0, session_open=101.0, avwap=100.5, closes=FLAT)
+    c = tm.build("long", nvda, "SMH", smh)
+    check("4 + 0 of 8", (c.passed, c.judged), (4, 8))
+    out = tm.lines(c)
+    check("the score up top", "4/8" in out[0], True)
+    check("a line per symbol", (out[1].strip().startswith("NVDA"), out[2].strip().startswith("SMH")), (True, True))
+    check("failing items in red", "\033[31m✗ below AVWAP" in out[2], True)
+    check("passing in green", "\033[32m✓ above AVWAP" in out[1], True)
+
+
+def test_short_words_say_where_the_price_is() -> None:
+    snap = tm.Snapshot("ANT", 90.0, session_open=95.0, avwap=92.0, closes=FLAT)
+    line = tm.lines(tm.build("short", snap))[1]
+    check("a passing short reads 'below'", "✓ below AVWAP 92.00" in line, True)
+    check("and 'down from open'", "✓ down from open 95.00" in line, True)
+
+
+def test_no_etf_says_so() -> None:
+    c = tm.build("long", tm.Snapshot("ANT", 1.0), etf_problem="no ETF for ANT -- 'etf ANT ETF' to set one")
+    check("the problem shown", "no ETF for ANT" in tm.lines(c)[-1], True)
+
+
+def test_universe_etf_column() -> None:
+    text = "AA\nNVDA SMH\n# comment line\nAAPL  # mega cap\n"
+    check("parsed", tm.parse_etfs(text), {"NVDA": "SMH"})
+    out = tm.set_etf(text, "aapl", "qqq")
+    check("rewritten in place, comment kept", out.splitlines()[3], "AAPL QQQ  # mega cap")
+    check("the rest untouched", out.splitlines()[:3], text.splitlines()[:3])
+    out = tm.set_etf(out, "NVDA", "SOXX")
+    check("changed", tm.parse_etfs(out)["NVDA"], "SOXX")
+    out = tm.set_etf(out, "ANT", "IWM")
+    check("added at the end", out.splitlines()[-1], "ANT IWM")
+
+
+def test_warm_cache_reads_the_etf_as_a_symbol() -> None:
+    """warm-cache splits universe.txt on whitespace: the ETF is warmed too,
+    so its daily closes are on disk for the MAs."""
+    from astor.cli import split_symbols
+
+    check("both", split_symbols("AA\nNVDA SMH\n"), ["AA", "NVDA", "SMH"])
+
+
+# -- the driver ---------------------------------------------------------------
+
+def _driver(etfs: dict[str, str]):
+    from astor.drivers.live import LiveDriver
+
+    d = LiveDriver.__new__(LiveDriver)
+    d.etfs, d._snapshots, d._pending = etfs, {}, set()
+    d._subs = {"NVDA": object(), "SMH": object()}
+    return d
+
+
+def _scanner():
+    levels = {s: NS(closes=tuple(FLAT), prev_close=100.0) for s in ("NVDA", "SMH")}
+    ind = {
+        "NVDA": NS(last_close=110.0, session_open=105.0, avwap=108.0),
+        "SMH": NS(last_close=99.0, session_open=101.0, avwap=100.5),
+    }
+    return NS(levels=levels, indicators=ind)
+
+
+def test_driver_judges_both_from_the_scanner() -> None:
+    c = asyncio.run(_driver({"NVDA": "SMH"}).checklist(_scanner(), "NVDA", "long"))
+    check("4/8", (c.etf, c.passed, c.judged), ("SMH", 4, 8))
+    check("the price kept for the record", c.price, 110.0)
+
+
+def test_driver_without_an_etf_judges_alone() -> None:
+    c = asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long"))
+    check("4/4", (c.passed, c.judged), (4, 4))
+    check("and says why", "etf NVDA ETF" in c.etf_problem, True)
+
+
+def test_an_etf_mapped_to_itself_is_judged_alone() -> None:
+    c = asyncio.run(_driver({"SMH": "SMH"}).checklist(_scanner(), "SMH", "short"))
+    check("4/4, no complaint", (c.passed, c.judged, c.etf_problem), (4, 4, ""))
+
+
+def test_warning_names_only_unmapped_and_not_etfs() -> None:
+    d = _driver({"NVDA": "SMH"})
+    w = d.etf_warning(["NVDA", "SMH", "ANT", "FRVO"])
+    check("names ANT and FRVO", "ANT, FRVO" in w, True)
+    check("not NVDA or SMH", ("NVDA" in w, "SMH," in w), (False, False))
+    check("nothing to say", d.etf_warning(["NVDA"]), None)
+
+
+TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+
+
+def main() -> None:
+    for fn in TESTS:
+        fn()
+        print(f"  ok  {fn.__name__}")
+    print(f"\n{len(TESTS)} tests passed.")
+
+
+if __name__ == "__main__":
+    main()

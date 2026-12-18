@@ -80,6 +80,12 @@ def _outside_rth(order: Order, now: datetime | None) -> None:
 # counts as failed. Each took under a second against the gateway.
 CONFIRM_TIMEOUT = 10.0
 
+# How long a target's cancel gets to take its one-cancels-all stop with it.
+# PCOR's and NVDA's had gone by the next read, well under a second; a stop
+# still working after this is taken to be staying -- and the wait is only
+# that long where one does stay.
+OCA_SETTLE = 3.0
+
 # How long an exit gets to fill before it is reported as still working.
 # Not a deadline on the order -- it stays working either way.
 FILL_REPORT_TIMEOUT = 120.0
@@ -136,9 +142,15 @@ async def _wait_for(cond: Callable[[], bool], timeout: float = CONFIRM_TIMEOUT) 
     return True
 
 
+# Codes IBKR sends on an order that went through. 481, "Order size was
+# reduced": a bracket child resized, its one-cancels-all sibling cut to
+# match -- MRNA, 2026-12-17, the target's 481 read as a failed squeeze.
+_NOTICES = {481}
+
+
 def _errors_since(trade: Trade, n: int) -> list[str]:
     """IBKR errors recorded on `trade` after its first `n` log entries."""
-    return [f"{e.errorCode} {e.message}" for e in trade.log[n:] if e.errorCode]
+    return [f"{e.errorCode} {e.message}" for e in trade.log[n:] if e.errorCode and e.errorCode not in _NOTICES]
 
 
 def working_orders(open_trades: list[Trade], symbol: str, account: str) -> list[Trade]:
@@ -416,6 +428,46 @@ class _OrderBase:
         ]
         return await _wait_for(lambda: all(t.orderStatus.status in _WORKING for t in placed))
 
+    async def _cancel_targets(
+        self, targets: list[Trade], stops: list[Trade]
+    ) -> tuple[list[Trade], list[Trade], list[Trade], dict[int, Trade], str]:
+        """Cancel `targets` and keep the position protected. A bracket's
+        target and stop are one-cancels-all at IBKR, and a cancel counts:
+        PCOR, 2026-12-16, the target cancelled took the stop with it and
+        trail found nothing left to cancel. A stop that goes that way is
+        placed again on its own, at its price and size. As _cancel, plus
+        {old stop's order id: its replacement} and what went wrong, if
+        anything."""
+        # Every stop still working, not only those IBKR names in the
+        # target's group: on a bracket astor placed itself, ib_async keeps
+        # astor's own order object, and IBKR's group is never filled in on
+        # it -- NVDA, 2026-12-18, nothing matched and the stop went unseen.
+        # A stop outside the group just outlasts OCA_SETTLE and stays.
+        siblings = [s for s in stops if s.orderStatus.status in _WORKING]
+        cancelled, filled, stuck = await self._cancel(targets)
+        if not siblings or not cancelled or filled:
+            # A target that filled takes the stop the way it should.
+            return cancelled, filled, stuck, {}, ""
+        await _wait_for(lambda: all(s.orderStatus.status not in _WORKING for s in siblings), OCA_SETTLE)
+        gone = [s for s in siblings if s.orderStatus.status in _CANCELLED]
+        if not gone:
+            return cancelled, filled, stuck, {}, ""
+        # No bigger than what's held: a target that filled in part before
+        # its cancel has already reduced the position.
+        held = abs(await fresh_position(self.ib, gone[0].contract.symbol, gone[0].order.account))
+        replaced = {}
+        for s in gone:
+            qty = min(o_qty(s.order), held)
+            if qty > 0:
+                replaced[s.order.orderId] = await self._place_stop(s.contract, s.order, qty, o_aux(s.order))
+        ok = await _wait_for(lambda: all(t.orderStatus.status in _WORKING for t in replaced.values()))
+        prices = _fmt_prices(gone)
+        if not ok:
+            return cancelled, filled, stuck, replaced, (
+                f"the stop {prices} went with it and was NOT placed again -- POSITION IS UNPROTECTED"
+            )
+        return cancelled, filled, stuck, replaced, ""
+
     async def _flatten(
         self, symbol: str, stops: list[Trade], contract: Contract, order: Order, extras: dict
     ) -> Outcome:
@@ -516,7 +568,8 @@ class _OrderBase:
         """Cancel the position's profit takers, waiting for IBKR to confirm.
         None when there were none. Not ok when one filled first -- the
         position has changed -- or the cancel wasn't confirmed."""
-        targets = await self._find_targets(symbol, account, exit_side)
+        working = working_orders(await self.ib.reqAllOpenOrdersAsync(), symbol, account)
+        targets = profit_takers(working, exit_side)
         if not targets:
             return None
         listed = _fmt_targets(targets)
@@ -524,15 +577,21 @@ class _OrderBase:
             return Outcome(True, f"{self._tag()}cancel target {listed}", {"target_cancelled": listed})
         if why := unbound_problem(targets):
             return Outcome(False, why)
-        cancelled, filled, stuck = await self._cancel(targets)
+        cancelled, filled, stuck, replaced, lost = await self._cancel_targets(
+            targets, protective_stops(working, exit_side)
+        )
         if filled:
             return Outcome(False, f"target {_fmt_targets(filled)} FILLED before the cancel -- CHECK THE POSITION")
         if stuck:
             return Outcome(False, f"target cancel NOT confirmed ({_fmt_targets(stuck)}) -- CHECK ORDERS")
+        if lost:
+            return Outcome(False, f"target {listed} cancelled, but {lost}")
         # Filled in part, then cancelled: what's left is held, the stop cut
-        # to match by IBKR -- the caller reads the position fresh.
+        # to match -- the caller reads the position fresh.
         part = [t for t in cancelled if num0(t.orderStatus.filled)]
         note = f" ({', '.join(f'{num0(t.orderStatus.filled):g} filled first' for t in part)})" if part else ""
+        if replaced:
+            note += f" (its stop went with it, placed again at {_fmt_prices(list(replaced.values()))})"
         return Outcome(True, f"target {listed} cancelled{note}", {"target_cancelled": listed})
 
     async def _find_stops(self, trade: TrackedTrade) -> tuple[list[Trade], str]:
@@ -656,6 +715,8 @@ class _OrderBase:
                     err = "filled first" if filled else "cancel not confirmed" if stuck else ""
                 else:
                     ok, err = await self._modify(t, qty=q)
+                    if not ok:
+                        done.append((t, q))
                 if not ok:
                     restored = await self._uncut(done, before)
                     return Outcome(
@@ -702,7 +763,7 @@ class _OrderBase:
                 before.setdefault(t.order.orderId, o_qty(t.order))
                 ok, err = await self._modify(t, qty=q)
                 if not ok:
-                    restored = await self._uncut(done, before)
+                    restored = await self._uncut(done + [(t, q)], before)
                     return Outcome(
                         False,
                         f"squeeze for the sale NOT confirmed ({err or 'no answer'}); nothing sold"
@@ -710,14 +771,24 @@ class _OrderBase:
                     )
                 done.append((t, q))
         elif targets:
-            cancelled, filled, stuck = await self._cancel(targets)
-            if filled or stuck:
+            cancelled, filled, stuck, replaced, lost = await self._cancel_targets(targets, stops)
+            # The cuts were made on stops that may since have been placed
+            # again: undoing them means the new orders.
+            for old, new in replaced.items():
+                done = [(new if t.order.orderId == old else t, q) for t, q in done]
+                if old in before:
+                    before[new.order.orderId] = before[old]
+            if filled or stuck or lost:
                 restored = await self._uncut(done, before)
+                why = ("FILLED before the cancel" if filled else "cancel NOT confirmed" if stuck
+                       else f"cancelled, but {lost}")
                 return Outcome(
                     False,
-                    f"target {'FILLED before the cancel' if filled else 'cancel NOT confirmed'}; nothing sold"
+                    f"target {why}; nothing sold"
                     + ("" if restored else " -- stops NOT restored") + " -- CHECK THE POSITION",
                 )
+            if replaced:
+                tgt_text += f" (its stop went with it, placed again at {_fmt_prices(list(replaced.values()))})"
         if tgt_text:
             extras["target_cut"] = tgt_text.lstrip(", ")
 
@@ -745,13 +816,25 @@ class _OrderBase:
                 "stop already cut -- CHECK THE POSITION",
                 extras,
             )
-        # Refused: the stops go back to covering the whole position
+        # Refused: the stops go back to covering the whole position. What
+        # IBKR had working at the refusal is kept first: MRNA, 2026-12-17,
+        # the IRA refused stop 2 + target 1 + sale 2 on 5 held as a short,
+        # though 4 + 1 + 2 on 7 went through, and the rule isn't known yet.
         errors = _errors_since(sale, 0)
+        try:
+            seen = working_orders(
+                await self.ib.reqAllOpenOrdersAsync(), trade.symbol, trade.account or ""
+            )
+            extras["working_at_refusal"] = [_describe_one(t.order) for t in seen if t.order.action == action]
+            extras["held_at_refusal"] = await self._position_size(trade)
+        except Exception as e:  # a diagnostic: never in the way of the undo
+            extras["working_at_refusal"] = f"not read: {e}"
         restored = await self._uncut(done, before)
         return Outcome(
             False,
             f"sale REFUSED ({'; '.join(errors) or sale.orderStatus.status}); "
-            + ("stops restored" if restored else "stops NOT restored -- CHECK THE POSITION"),
+            + ("stops restored" if restored else "stops NOT restored -- CHECK THE POSITION")
+            + (f"; IBKR had working: {', '.join(w)}" if isinstance(w := extras["working_at_refusal"], list) else ""),
             extras,
         )
 
@@ -779,14 +862,16 @@ class _OrderBase:
 
     async def _uncut(self, done: list[tuple[Trade, float]], before: dict[int, float]) -> bool:
         """Put the stops and targets `exit_shares` cut back to their old
-        sizes. Only stops are ever cancelled outright."""
+        sizes. Only stops are ever cancelled outright. `done` may include
+        a cut that read as failed: it can have gone through all the same,
+        so anything whose size differs from before goes back."""
         ok = True
         for t, q in done:
             size = before[t.order.orderId]
             if q == 0:
                 placed = await self._place_stop(t.contract, t.order, size, o_aux(t.order))
                 ok &= await _wait_for(lambda p=placed: p.orderStatus.status in _WORKING)
-            else:
+            elif o_qty(t.order) != size:
                 ok &= (await self._modify(t, qty=size))[0]
         return ok
 

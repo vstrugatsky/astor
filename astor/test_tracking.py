@@ -89,6 +89,19 @@ def test_track_announces_exactly_what_trail_does() -> None:
     check("under 2R at the close: a notice", close1(tr, "NVDA", 104.0, late, late + timedelta(minutes=1)).kind, "eod")
 
 
+def test_only_trail_says_it_exits_on_the_next_close() -> None:
+    """Started past its giveback: trail warns it will exit on the next
+    close; track sends nothing, so it never says so (BAH, 2026-12-16)."""
+    from astor.drivers.live import _trail_start_state
+
+    tr = SellRuleTracker()
+    t = tr.track("BAH", 102.83, 103.49, opened_at=OPEN, peak=101.01)
+    closes = [101.01, 101.80]  # 1.2R back, R 0.66
+    check("trail warns", "exits on the next close" in _trail_start_state(t, closes, trailing=True), True)
+    check("track doesn't", "exits on the next close" in _trail_start_state(t, closes, trailing=False), False)
+    check("track still gives the numbers", "gave back" in _trail_start_state(t, closes, trailing=False), True)
+
+
 def test_track_sells_on_the_tiered_giveback() -> None:
     tr = SellRuleTracker()
     tr.track("NVDA", entry=100.0, stop=95.0)  # R=5
@@ -369,7 +382,7 @@ def _driver_holding(*held: tuple[str, str, float]):
     from astor.drivers.live import LiveDriver
 
     d = LiveDriver.__new__(LiveDriver)
-    d.tracker, d.trailer = SellRuleTracker(), TrailTracker()
+    d.tracker, d.trailer, d._retired = SellRuleTracker(), TrailTracker(), {}
     positions = [NS(contract=NS(symbol=s), account=a, position=dec(n)) for s, a, n in held]
     d.ib = NS(positions=lambda: positions)
     return d
@@ -399,6 +412,57 @@ def test_flat_position_ends_an_unnamed_trade_only_when_nothing_is_held() -> None
     d.tracker.track("CCXI", 10.77, 10.50)
     d._on_position(_flat("CCXI", "U1234566"))
     check("held nowhere -> dropped", d.tracker.trades, {})
+
+
+def _driver_short(avg_cost: float, shares: float = -91):
+    from types import SimpleNamespace as NS
+
+    d = _driver_holding()
+    d._retired, d._subs, d._pending = {}, {"BAH"}, set()
+    positions = [NS(contract=NS(symbol="BAH"), account="U1234566", position=dec(shares), avgCost=dec(avg_cost))]
+    d.ib = NS(positions=lambda: positions, managedAccounts=lambda: ["U1234566"])
+    return d
+
+
+def test_untrail_keeps_the_original_risk_for_a_later_track() -> None:
+    """BAH, 2026-12-16: trail moved the stop to breakeven, the trader
+    untrailed and tracked -- R must still be from the original stop."""
+    import asyncio
+
+    d = _driver_short(102.8198)
+    d.trailer.track("BAH", 102.83, 103.49, account="U1234566")
+    d.untrail("BAH", "U1234566")
+    out = asyncio.run(d._open_trade(None, "BAH", None, None, "r", None, None, "track"))
+    check("entry and original stop", out[:3], (102.83, 103.49, "U1234566"))
+
+
+def test_retired_levels_not_used_for_a_new_position() -> None:
+    d = _driver_short(95.10)
+    d.trailer.track("BAH", 102.83, 103.49, account="U1234566")
+    d.untrail("BAH", "U1234566")
+    check("entry far from the old one: not the same trade", d._known_trade("BAH", "U1234566"), None)
+    d = _driver_short(102.82, shares=91)
+    d.trailer.track("BAH", 102.83, 103.49, account="U1234566")
+    d.untrail("BAH", "U1234566")
+    check("long now: not the same trade", d._known_trade("BAH", "U1234566"), None)
+
+
+def test_track_refuses_a_breakeven_stop_from_ibkr() -> None:
+    import asyncio
+
+    import astor.drivers.live as live
+
+    d = _driver_short(102.8198)
+    real = live.resolve_open_trade
+    try:
+        for stop, refused in ((102.83, True), (102.50, True), (102.86, True), (102.95, False), (103.49, False)):
+            async def resolved(ib, symbol, account=None, stop=stop):
+                return 102.8198, stop, "U1234566"
+            live.resolve_open_trade = resolved
+            out = asyncio.run(d._open_trade(None, "BAH", None, None, "r", None, None, "track"))
+            check(f"stop {stop} refused", isinstance(out, str) and "original risk" in out, refused)
+    finally:
+        live.resolve_open_trade = real
 
 
 # -- exit plans: rules, shares, R coefficient, close ------------------------
@@ -524,8 +588,8 @@ def _executor_holding(held: float, stops: list[tuple[float, float]]):
 
     trades = [
         NS(contract=NS(symbol="XYZ"), orderStatus=NS(status="Submitted"),
-           order=NS(account="U1", action="SELL", orderType="STP", totalQuantity=q,
-                    auxPrice=p, parentId=0, orderId=-(i + 1)))
+           order=NS(account="U1", action="SELL", orderType="STP", totalQuantity=dec(q),
+                    auxPrice=dec(p), parentId=0, orderId=-(i + 1)))
         for i, (q, p) in enumerate(stops)
     ]
 
@@ -564,8 +628,8 @@ def _live_executor(held: float, stops: list[tuple[float, float]], fill_after_sto
     state = {"held": held, "stop_reads": 0}
     trades = [
         NS(contract=NS(symbol="XYZ"), orderStatus=NS(status="Submitted"), log=[],
-           order=NS(account="U1", action="SELL", orderType="STP", totalQuantity=q,
-                    auxPrice=p, parentId=0, orderId=-(i + 1)))
+           order=NS(account="U1", action="SELL", orderType="STP", totalQuantity=dec(q),
+                    auxPrice=dec(p), parentId=0, orderId=-(i + 1)))
         for i, (q, p) in enumerate(stops)
     ]
     sent = []
@@ -629,6 +693,134 @@ def test_partial_sale_survives_a_tranche_filling_mid_way() -> None:
     check("never sells more than held", sold <= 50, True)
     check(f"stops ({covered}) cover no more than what's left ({left})", covered <= left, True)
     check("and says what happened", bool(out.text), True)
+
+
+def _bracket_executor(held: float, stop: float, target: float):
+    """A long of `held` with the stop and target a bracket left:
+    one-cancels-all, and -- as at IBKR -- a cancel of one cancels the
+    other (PCOR, 2026-12-16). The group is known to the fake IBKR only:
+    astor's own order objects never get it (NVDA, 2026-12-18)."""
+    from types import SimpleNamespace as NS
+
+    ex, trades, sent, state, run = _live_executor(held, [(held, stop)])
+    group = {id(trades[0]): "G"}
+    trades[0].order.tif, trades[0].order.outsideRth = "GTC", False
+    trades.append(
+        NS(contract=NS(symbol="XYZ"), orderStatus=NS(status="Submitted", filled=0), log=[],
+           order=NS(account="U1", action="SELL", orderType="LMT", tif="GTC", totalQuantity=dec(held),
+                    lmtPrice=dec(target), parentId=0, orderId=-9))
+    )
+    group[id(trades[-1])] = "G"
+    plain_cancel = ex._cancel
+
+    async def cancel(ts):
+        out = await plain_cancel(ts)
+        for t in ts:
+            for s in trades:
+                if s is not t and group.get(id(s)) is not None and group.get(id(s)) == group.get(id(t)) \
+                        and s.orderStatus.status == "Submitted":
+                    s.orderStatus.status = "Cancelled"
+        return out
+
+    plain_place = ex.ib.placeOrder
+
+    def place(contract, order):
+        # a new stop shows among the open orders, as at IBKR
+        t = plain_place(NS(symbol="XYZ"), order)
+        if order.orderType == "STP":
+            order.parentId, order.orderId = 0, -(len(trades) + 10)
+            trades.append(t)
+        return t
+
+    ex._cancel, ex.ib.placeOrder = cancel, place
+    return ex, trades, sent, state, run
+
+
+def test_whole_exit_survives_the_target_taking_the_stop() -> None:
+    ex, trades, sent, state, run = _bracket_executor(96, 98.0, 106.0)
+    out = run(ex.exit(TrackedTrade("XYZ", 100.0, 98.0, account="U1")))
+    check("exited", out.ok, True)
+    check("the stop placed again, then the 96 sold",
+          [(o.orderType, o.totalQuantity) for o in sent], [("STP", 96), (sent[-1].orderType, 96)])
+    check("not a stop, the exit", sent[-1].orderType != "STP", True)
+    check("says so", "placed again at 96@98.00" in out.text, True)
+
+
+def test_partial_sale_to_one_share_keeps_it_protected() -> None:
+    """99 of 100 sold: no room for stop and target both, so the target
+    goes -- and takes the stop. The one share left must still be covered."""
+    ex, trades, sent, state, run = _bracket_executor(100, 98.0, 106.0)
+    out = run(ex.exit_shares(TrackedTrade("XYZ", 100.0, 98.0, account="U1"), 99))
+    check("sold", out.ok, True)
+    stops = [o for o in sent if o.orderType == "STP"]
+    check("a 1-share stop placed again at 98", [(o.totalQuantity, o.auxPrice) for o in stops], [(1, 98.0)])
+    check("99 sold", [o.totalQuantity for o in sent if o.orderType != "STP"], [99])
+
+
+def test_a_481_is_not_a_failed_modify() -> None:
+    """MRNA, 2026-12-17: the target's size cut came back with 481, "Order
+    size was reduced" -- IBKR's note, not a refusal."""
+    import asyncio
+    from types import SimpleNamespace as NS
+
+    from astor.drivers.orders import TrailExecutor
+
+    t = NS(contract=NS(symbol="XYZ"), log=[], orderStatus=NS(status="Submitted"),
+           order=NS(totalQuantity=5, auxPrice=0.0, lmtPrice=284.05, transmit=False))
+
+    def place(contract, order):
+        t.log.append(NS(errorCode=481, message="Order size was reduced."))
+        t.order = order
+        return t
+
+    ex = TrailExecutor(NS(placeOrder=place), False, lambda *a: None, lambda *a: None)
+    ok, err = asyncio.run(ex._modify(t, qty=1))
+    check("went through", (ok, err), (True, ""))
+
+
+def test_undo_restores_a_cut_that_read_as_failed() -> None:
+    """A cut reported failed may have gone through: the undo puts back
+    whatever no longer has its old size -- MRNA's target was left at 1."""
+    import asyncio
+    from types import SimpleNamespace as NS
+
+    from astor.drivers.orders import TrailExecutor
+
+    stop = NS(order=NS(orderId=1, totalQuantity=5))
+    target = NS(order=NS(orderId=2, totalQuantity=1))  # cut to 1, though "failed"
+    modified = []
+
+    async def modify(t, qty=None, **k):
+        modified.append((t.order.orderId, qty))
+        t.order.totalQuantity = qty
+        return True, ""
+
+    ex = TrailExecutor(NS(), False, lambda *a: None, lambda *a: None)
+    ex._modify = modify
+    asyncio.run(ex._uncut([(stop, 3), (target, 1)], {1: 5, 2: 5}))
+    check("only the target, back to 5", modified, [(2, 5)])
+
+
+def test_a_refused_sale_records_what_ibkr_had_working() -> None:
+    from types import SimpleNamespace as NS
+
+    ex, trades, sent, state, run = _bracket_executor(5, 98.0, 106.0)
+    plain_place = ex.ib.placeOrder
+
+    def place(contract, order):
+        t = plain_place(contract, order)
+        if order.orderType != "STP":  # the sale: refused as a short
+            t.orderStatus.status, t.isDone = "Inactive", lambda: True
+            t.log.append(NS(errorCode=201, message="CANNOT SHORT THIS ASSET."))
+        return t
+
+    ex.ib.placeOrder = place
+    out = run(ex.exit_shares(TrackedTrade("XYZ", 100.0, 98.0, account="U1"), 2))
+    check("refused", out.ok, False)
+    check("held recorded", out.extras["held_at_refusal"], 5)
+    check("the working sells recorded", len(out.extras["working_at_refusal"]), 2)
+    check("and shown", "IBKR had working:" in out.text, True)
+    check("stop back to 5", trades[0].order.totalQuantity, 5)
 
 
 def test_plan_shares_three_ways_and_levels() -> None:
