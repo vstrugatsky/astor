@@ -56,8 +56,9 @@ from astor.core.tracking import TrackedTrade
 CONFIRM_TIMEOUT = 10.0
 
 # How long a target's cancel gets to take its one-cancels-all stop with it.
-# PCOR's had gone by the next read, well under a second; a stop still
-# working after this is taken to be staying.
+# PCOR's and NVDA's had gone by the next read, well under a second; a stop
+# still working after this is taken to be staying -- and the wait is only
+# that long where one does stay.
 OCA_SETTLE = 3.0
 
 # How long an exit gets to fill before it is reported as still working.
@@ -405,11 +406,12 @@ class _OrderBase:
         placed again on its own, at its price and size. As _cancel, plus
         {old stop's order id: its replacement} and what went wrong, if
         anything."""
-        groups = {g for t in targets if (g := getattr(t.order, "ocaGroup", ""))}
-        siblings = [
-            s for s in stops
-            if groups and getattr(s.order, "ocaGroup", "") in groups and s.orderStatus.status in _WORKING
-        ]
+        # Every stop still working, not only those IBKR names in the
+        # target's group: on a bracket astor placed itself, ib_async keeps
+        # astor's own order object, and IBKR's group is never filled in on
+        # it -- NVDA, 2026-12-18, nothing matched and the stop went unseen.
+        # A stop outside the group just outlasts OCA_SETTLE and stays.
+        siblings = [s for s in stops if s.orderStatus.status in _WORKING]
         cancelled, filled, stuck = await self._cancel(targets)
         if not siblings or not cancelled or filled:
             # A target that filled takes the stop the way it should.

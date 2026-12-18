@@ -695,26 +695,28 @@ def test_partial_sale_survives_a_tranche_filling_mid_way() -> None:
 
 
 def _bracket_executor(held: float, stop: float, target: float):
-    """A short-free long of `held` with the stop and target a bracket left:
+    """A long of `held` with the stop and target a bracket left:
     one-cancels-all, and -- as at IBKR -- a cancel of one cancels the
-    other (PCOR, 2026-12-16)."""
+    other (PCOR, 2026-12-16). The group is known to the fake IBKR only:
+    astor's own order objects never get it (NVDA, 2026-12-18)."""
     from types import SimpleNamespace as NS
 
     ex, trades, sent, state, run = _live_executor(held, [(held, stop)])
-    trades[0].order.ocaGroup = "G"
+    group = {id(trades[0]): "G"}
     trades[0].order.tif, trades[0].order.outsideRth = "GTC", False
     trades.append(
         NS(contract=NS(symbol="XYZ"), orderStatus=NS(status="Submitted", filled=0), log=[],
            order=NS(account="U1", action="SELL", orderType="LMT", tif="GTC", totalQuantity=held,
-                    lmtPrice=target, parentId=0, orderId=-9, ocaGroup="G"))
+                    lmtPrice=target, parentId=0, orderId=-9))
     )
+    group[id(trades[-1])] = "G"
     plain_cancel = ex._cancel
 
     async def cancel(ts):
         out = await plain_cancel(ts)
         for t in ts:
             for s in trades:
-                if s is not t and getattr(s.order, "ocaGroup", "") == t.order.ocaGroup \
+                if s is not t and group.get(id(s)) is not None and group.get(id(s)) == group.get(id(t)) \
                         and s.orderStatus.status == "Submitted":
                     s.orderStatus.status = "Cancelled"
         return out
