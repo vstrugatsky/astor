@@ -97,6 +97,49 @@ def test_warm_cache_reads_the_etf_as_a_symbol() -> None:
     check("both", split_symbols("AA\nNVDA SMH\n"), ["AA", "NVDA", "SMH"])
 
 
+def _walk(rets, start=100.0):
+    out = [start]
+    for r in rets:
+        out.append(out[-1] * (1 + r))
+    return out
+
+
+WIGGLE = [0.01, -0.02, 0.015, -0.005, 0.03, -0.01] * 10  # 60 returns
+
+
+def test_correl_on_returns_not_prices() -> None:
+    same = _walk(WIGGLE)
+    double = _walk([2 * r for r in WIGGLE])
+    mirror = _walk([-r for r in WIGGLE])
+    out = tm.correlations({"ORCL": same, "IGV": double, "SH": mirror, "FLAT": [50.0] * 61}, "ORCL", ["SH", "IGV", "FLAT"])
+    check("best first, flat last", [c for c, _, _ in out], ["IGV", "SH", "FLAT"])
+    check("twice the moves is still +1", round(out[0][1], 6), 1.0)
+    check("the mirror is -1", round(out[1][1], 6), -1.0)
+    check("flat has no r", out[2][1], None)
+    check("60 days", out[0][2], 60)
+
+
+def test_correl_lines_up_from_the_latest_close() -> None:
+    orcl = _walk(WIGGLE)
+    # a recent listing: only the last 30 closes, the same days as ORCL's last 30
+    new = orcl[-30:]
+    (_, r, n), = tm.correlations({"ORCL": orcl, "NEW": new}, "ORCL", ["NEW"])
+    check("29 days in common, r = 1", (n, round(r, 6)), (29, 1.0))
+    (_, r, n), = tm.correlations({"ORCL": orcl, "TINY": orcl[-10:]}, "ORCL", ["TINY"])
+    check("too few days: n/a", (r, n), (None, 9))
+    (_, r, n), = tm.correlations({"ORCL": orcl}, "ORCL", ["NONE"])
+    check("no closes: n/a", (r, n), (None, 0))
+
+
+def test_correl_args() -> None:
+    from astor.cli import _correl_args
+
+    check("comma list", _correl_args("orcl QQQ,IGV, WGMI"), ("ORCL", ["QQQ", "IGV", "WGMI"]))
+    check("itself and repeats dropped", _correl_args("ORCL ORCL QQQ QQQ"), ("ORCL", ["QQQ"]))
+    check("no candidates", _correl_args("ORCL"), None)
+    check("junk", _correl_args("ORCL $$$"), None)
+
+
 # -- the driver ---------------------------------------------------------------
 
 def _driver(etfs: dict[str, str]):
