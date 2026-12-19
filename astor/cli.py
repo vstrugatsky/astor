@@ -48,8 +48,8 @@ from pathlib import Path
 
 from ib_async import IB
 
+from astor.core.checklist import correl_lines, correlations, read_etfs, valid_symbol
 from astor.core.checklist import lines as checklist_lines
-from astor.core.checklist import valid_symbol
 from astor.core.exit_plan import parse_trade_command
 from astor.core.indicators import SessionIndicators, compute_interval_rvol, compute_rvol
 from astor.core.order_entry import (
@@ -1237,6 +1237,7 @@ _CONSOLE_COMMANDS = (
     "avwap, r2g/g2r and reversal alerts its way), 'alert AAPL s, < 345' (on a 1-min close crossing; "
     "re-arms; this session only), 'alerts', 'unalert SYM [> P ...]', "
     "'check SYM l|s' (the entry checklist, also shown before buy/sell), 'etf SYM ETF' (the checklist's ETF), "
+    "'correl SYM ETF1,ETF2' (daily-return correlation over the last 200 days, to pick it), "
     "'list', 'quit'.\n"
     "Orders ([ACCOUNT] = ira/reg/ID): "
     "'buy|sell SYM [ACCOUNT] [QTY] stop P [when P] [lim P] [urgent] [mkt] [loss $] [tgt 2r|P|none]' "
@@ -1293,6 +1294,42 @@ def _pause_args(words: list[str], resume: bool) -> tuple[list[str] | None, list[
     if not symbols:
         raise CommandError(usage)
     return setups, symbols
+
+
+def _correl_args(rest: str) -> tuple[str, list[str]] | None:
+    words = rest.upper().replace(",", " ").split()
+    if len(words) < 2 or not all(valid_symbol(w) for w in words):
+        return None
+    return words[0], list(dict.fromkeys(w for w in words[1:] if w != words[0]))
+
+
+async def _correl(ref: ReplayDriver, symbol: str, candidates: list[str], mapped: str | None) -> list[str]:
+    """The lines for `correl`: off the daily closes fetch_levels keeps
+    (cached nightly by warm-cache; fetched and cached otherwise)."""
+    levels = await ref.fetch_levels([symbol, *candidates])
+    closes = {s: lv.closes for s, lv in levels.items()}
+    if symbol not in closes:
+        return [f"IBKR has no daily closes for {symbol}."]
+    return correl_lines(symbol, correlations(closes, symbol, candidates), mapped)
+
+
+async def cmd_correl(args: argparse.Namespace) -> int:
+    """`correl` without a live session: which ETF a ticker trades with."""
+    parsed = _correl_args(" ".join(args.symbols))
+    if parsed is None:
+        logger.error("Usage: correl SYM ETF1,ETF2  (e.g. 'correl ORCL QQQ,IGV,WGMI')")
+        return 2
+    symbol, candidates = parsed
+    mapped = read_etfs(Path(args.universe_file)).get(symbol)
+    ib = IB()
+    await ib.connectAsync(args.host, args.port, clientId=args.client_id, timeout=15)
+    try:
+        ref = ReplayDriver(ib, next_trading_session(datetime.now(ET)), "1 min", Path(args.cache_dir))
+        out = await _correl(ref, symbol, candidates, mapped)
+    finally:
+        ib.disconnect()
+    print("\n".join(out))
+    return 0
 
 
 async def _show_checklist(driver: LiveDriver, scanner: Scanner, symbol: str, direction: str):
@@ -1489,6 +1526,19 @@ async def _live_console(
             checked = await _show_checklist(driver, scanner, words[0].upper(), side)
             if checked is not None:
                 driver.record_checklist(store, run_id, checked, "check", None)
+        elif cmd == "correl":
+            parsed = _correl_args(rest)
+            if parsed is None:
+                print("  Usage: correl SYM ETF1,ETF2  (e.g. 'correl ORCL QQQ,IGV,WGMI')")
+                continue
+            symbol, candidates = parsed
+            try:
+                out = await _correl(driver._ref, symbol, candidates, driver.etfs.get(symbol))
+            except Exception as e:
+                logger.exception("correl for %s failed", symbol)
+                out = [f"correl failed: {e}"]
+            for line in out:
+                print(f"  {line}")
         elif cmd == "etf":
             words = rest.split()
             if len(words) != 2:
@@ -2124,6 +2174,19 @@ def build_parser() -> argparse.ArgumentParser:
     # Distinct from replay/live/warm-cache/purge-db/explain's client IDs.
     pr.add_argument("--client-id", type=int, default=26)
 
+    co = sub.add_parser(
+        "correl",
+        help="Daily-return correlation of a ticker with candidate ETFs over the "
+        "last 200 days -- for picking the checklist's ETF",
+    )
+    co.add_argument("symbols", nargs="+", help="SYM ETF1,ETF2 (e.g. ORCL QQQ,IGV,WGMI)")
+    co.add_argument("--universe-file", default="universe.txt", help="To show the ETF it has now")
+    co.add_argument("--cache-dir", default="data/bars")
+    co.add_argument("--host", default="127.0.0.1")
+    co.add_argument("--port", type=int, default=4001)
+    # Distinct from every other command's client ID.
+    co.add_argument("--client-id", type=int, default=29)
+
     po = sub.add_parser(
         "positions",
         help="Show open positions from both of IBKR's feeds plus working "
@@ -2247,6 +2310,7 @@ def main() -> None:
         "profile": cmd_profile,
         "positions": cmd_positions,
         "trades": cmd_trades,
+        "correl": cmd_correl,
     }[args.command]
     raise SystemExit(asyncio.run(cmd(args)))
 
