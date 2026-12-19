@@ -224,31 +224,58 @@ def correlation(xs: Sequence[float], ys: Sequence[float]) -> float | None:
     return sxy / (sxx * syy) ** 0.5 if sxx and syy else None
 
 
+@dataclass(frozen=True)
+class Correl:
+    candidate: str
+    r: float | None
+    days: int  # daily returns in common
+    older: float | None = None  # r over the older half of those days
+    recent: float | None = None  # and over the recent half
+
+
 def correlations(
     closes: dict[str, Sequence[float]], symbol: str, candidates: Sequence[str]
-) -> list[tuple[str, float | None, int]]:
-    """(candidate, r, days) for each, best first: the correlation of the
-    ticker's daily returns with the candidate's -- returns, not prices, or
-    any two things that went up would correlate. Closes carry no dates, so
-    the two series are lined up from the latest close back, over as many
-    days as both have."""
+) -> list[Correl]:
+    """Each candidate's correlation with the ticker's daily returns, best
+    first -- returns, not prices, or any two things that went up would
+    correlate. Closes carry no dates, so the two series are lined up from
+    the latest close back, over as many days as both have.
+
+    The same r over each half of those days, too: a real relationship
+    holds in both, one shared event (an outage, earnings the same week)
+    shows in one."""
     mine = daily_returns(closes.get(symbol, ()))
+
+    def r_over(xs: list[float], ys: list[float]) -> float | None:
+        return correlation(xs, ys) if len(xs) >= CORREL_MIN_DAYS else None
+
     out = []
     for c in candidates:
         theirs = daily_returns(closes.get(c, ()))
         n = min(len(mine), len(theirs))
-        r = correlation(mine[-n:], theirs[-n:]) if n >= CORREL_MIN_DAYS else None
-        out.append((c, r, n))
-    return sorted(out, key=lambda t: (t[1] is None, -(t[1] or 0)))
+        xs, ys = (mine[-n:], theirs[-n:]) if n else ([], [])
+        h = n // 2
+        out.append(Correl(c, r_over(xs, ys), n, r_over(xs[:h], ys[:h]), r_over(xs[h:], ys[h:])))
+    return sorted(out, key=lambda k: (k.r is None, -(k.r or 0)))
 
 
-def correl_lines(symbol: str, results: list[tuple[str, float | None, int]], mapped: str | None) -> list[str]:
-    width = max(len(c) for c, _, _ in results)
-    out = [f"{_BOLD}CORREL {symbol}{_RESET}  daily returns" + (f"; its ETF now: {mapped}" if mapped else "")]
-    for c, r, n in results:
-        if r is None:
-            why = "no daily closes" if n == 0 else f"only {n} days in common"
-            out.append(f"  {c:<{width}}  {_GREY}n/a ({why}){_RESET}")
+def correl_lines(symbol: str, results: list[Correl], mapped: str | None) -> list[str]:
+    width = max(len(k.candidate) for k in results)
+
+    def half(r: float | None) -> str:
+        return f"{r:+.2f}" if r is not None else "  n/a"
+
+    out = [
+        f"{_BOLD}CORREL {symbol}{_RESET}  daily returns" + (f"; its ETF now: {mapped}" if mapped else ""),
+        f"  {'':<{width}}    all   older  recent",
+    ]
+    for k in results:
+        if k.r is None:
+            why = "no daily closes" if k.days == 0 else f"only {k.days} days in common"
+            out.append(f"  {k.candidate:<{width}}  {_GREY}n/a ({why}){_RESET}")
         else:
-            out.append(f"  {c:<{width}}  {r:+.2f}  {_GREY}{n} days{_RESET}")
+            out.append(
+                f"  {k.candidate:<{width}}  {k.r:+.2f}   {half(k.older)}   {half(k.recent)}"
+                f"  {_GREY}{k.days} days{_RESET}"
+            )
     return out

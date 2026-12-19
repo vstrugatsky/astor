@@ -112,23 +112,36 @@ def test_correl_on_returns_not_prices() -> None:
     double = _walk([2 * r for r in WIGGLE])
     mirror = _walk([-r for r in WIGGLE])
     out = tm.correlations({"ORCL": same, "IGV": double, "SH": mirror, "FLAT": [50.0] * 61}, "ORCL", ["SH", "IGV", "FLAT"])
-    check("best first, flat last", [c for c, _, _ in out], ["IGV", "SH", "FLAT"])
-    check("twice the moves is still +1", round(out[0][1], 6), 1.0)
-    check("the mirror is -1", round(out[1][1], 6), -1.0)
-    check("flat has no r", out[2][1], None)
-    check("60 days", out[0][2], 60)
+    check("best first, flat last", [k.candidate for k in out], ["IGV", "SH", "FLAT"])
+    check("twice the moves is still +1", round(out[0].r, 6), 1.0)
+    check("the mirror is -1", round(out[1].r, 6), -1.0)
+    check("flat has no r", out[2].r, None)
+    check("60 days", out[0].days, 60)
 
 
 def test_correl_lines_up_from_the_latest_close() -> None:
     orcl = _walk(WIGGLE)
     # a recent listing: only the last 30 closes, the same days as ORCL's last 30
-    new = orcl[-30:]
-    (_, r, n), = tm.correlations({"ORCL": orcl, "NEW": new}, "ORCL", ["NEW"])
-    check("29 days in common, r = 1", (n, round(r, 6)), (29, 1.0))
-    (_, r, n), = tm.correlations({"ORCL": orcl, "TINY": orcl[-10:]}, "ORCL", ["TINY"])
-    check("too few days: n/a", (r, n), (None, 9))
-    (_, r, n), = tm.correlations({"ORCL": orcl}, "ORCL", ["NONE"])
-    check("no closes: n/a", (r, n), (None, 0))
+    (k,) = tm.correlations({"ORCL": orcl, "NEW": orcl[-30:]}, "ORCL", ["NEW"])
+    check("29 days in common, r = 1", (k.days, round(k.r, 6)), (29, 1.0))
+    check("halves of 14 and 15: too short", (k.older, k.recent), (None, None))
+    (k,) = tm.correlations({"ORCL": orcl, "TINY": orcl[-10:]}, "ORCL", ["TINY"])
+    check("too few days: n/a", (k.r, k.days), (None, 9))
+    (k,) = tm.correlations({"ORCL": orcl}, "ORCL", ["NONE"])
+    check("no closes: n/a", (k.r, k.days), (None, 0))
+
+
+def test_correl_halves_catch_a_one_time_link() -> None:
+    """Moving together in the recent half only: the whole window reads a
+    middling r, the halves say where it came from."""
+    orcl = _walk(WIGGLE)
+    peer = _walk([-r for r in WIGGLE[:30]] + WIGGLE[30:])  # opposite, then in step
+    (k,) = tm.correlations({"ORCL": orcl, "PEER": peer}, "ORCL", ["PEER"])
+    check("recent half: in step", round(k.recent, 6), 1.0)
+    check("older half: opposite", round(k.older, 6), -1.0)
+    check("all: in between", k.older < k.r < k.recent, True)
+    out = tm.correl_lines("ORCL", [k], None)
+    check("a column per half", out[1].split(), ["all", "older", "recent"])
 
 
 def test_correl_args() -> None:
