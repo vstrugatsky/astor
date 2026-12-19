@@ -1269,7 +1269,7 @@ _CONSOLE_COMMANDS = (
     "'trail SYM [ENTRY STOP] [ACCOUNT] [1.5R] [PCT gb|avwap|be ...] [close 2.5R|close exit]' "
     "(e.g. 'trail XYZ 1.5R 35% gb 35% avwap 30% be close exit'; track takes the same), "
     "'untrail SYM [ACCOUNT]', 'untrack SYM [ACCOUNT]', "
-    "'positions', 'trades', 'mute', 'unmute', 'pause SETUP SYM1,SYM2', 'resume [SETUP] SYM1,SYM2', "
+    "'positions', 'trades [sheet]' (sheet: copy the exits as the trading sheet's rows), 'mute', 'unmute', 'pause SETUP SYM1,SYM2', 'resume [SETUP] SYM1,SYM2', "
     "'alert SYM > P|avwap|ma50', 'alert SYM < ...', 'alert SYM g2r|r2g', 'alert SYM l|s' (a bias: "
     "avwap, r2g/g2r and reversal alerts its way), 'alert AAPL s, < 345' (on a 1-min close crossing; "
     "re-arms; this session only), 'alerts', 'unalert SYM [> P ...]', "
@@ -1632,8 +1632,16 @@ async def _live_console(
             # IBKR's trading day, not the session live targets: started
             # after the close, that's the next one, and today's after-hours
             # fills would be missing (PL, 2026-12-11).
-            for line in format_trades(await todays_trades(driver.ib, store, trading_day(datetime.now(ET))), _pnl_color):
+            if rest.strip().lower() not in ("", "sheet"):
+                print("  Usage: trades [sheet]  ('sheet' also copies the exits as the trading sheet's rows)")
+                continue
+            day = trading_day(datetime.now(ET))
+            trades = await todays_trades(driver.ib, store, day)
+            for line in format_trades(trades, _pnl_color):
                 print(line)
+            if rest.strip():
+                start, end = trading_day_window(day, ET)
+                _to_clipboard(*sheet_rows(trades, store.stop_moves(start - CARRIED_LOOKBACK, end)))
         elif cmd in ("list", "status", "tickers"):
             tracked = driver.status()
             total = len(tracked["live"]) + len(tracked["pending"])
