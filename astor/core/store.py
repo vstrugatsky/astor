@@ -8,6 +8,7 @@ in results is indistinguishable from a difference in settings.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import date, datetime
 from decimal import Decimal
@@ -562,6 +563,30 @@ class TriggerStore:
                 "limit": float(limit) if kind == "order_enter" and limit is not None else None,
                 "source": "enter" if kind == "order_enter" else "track/trail",
             })
+        return out
+
+    def stop_moves(self, start: datetime, end: datetime) -> list[dict]:
+        """Every stop astor moved from `start` up to `end`, oldest first: a
+        `stop` command's new prices and trail's breakeven move. Rows: time,
+        symbol, account, stops (prices; a split stop has several)."""
+        rows = self.conn.execute(
+            "SELECT detection_ts, symbol, kind, extras_json FROM alerts"
+            " WHERE kind IN ('order_stop', 'trail_breakeven') AND detection_ts >= ? AND detection_ts < ?"
+            " ORDER BY detection_ts",
+            (start.isoformat(), end.isoformat()),
+        ).fetchall()
+        out = []
+        for ts, symbol, kind, x in rows:
+            extras = json.loads(x)
+            if not extras.get("ok") or extras.get("dry_run") or not extras.get("account"):
+                continue
+            if kind == "order_stop":  # 'after': '20@137.55', '10@1.20, 10@1.30' or 'none'
+                stops = [float(p) for p in re.findall(r"@([\d.]+)", extras.get("after") or "")]
+            else:
+                stops = [float(extras["breakeven"])] if extras.get("breakeven") is not None else []
+            if stops:
+                out.append({"time": datetime.fromisoformat(ts), "symbol": symbol,
+                            "account": extras["account"], "stops": stops})
         return out
 
     def earlier_entries(self, since: date, before: datetime) -> list[dict]:

@@ -267,6 +267,58 @@ def test_the_trading_day_rolls_at_8pm() -> None:
     check("Friday's stops", [r["stop"] for r in store.stop_records(*trading_day_window(fri, ET))], [76.5, 11.49])
 
 
+def test_sheet_rows() -> None:
+    """MRNA 2026-12-17's shape: one entry, three exits, a moved stop -- a
+    row per exit, newest first, with the sheet's own formulas."""
+    import tempfile
+    from pathlib import Path
+
+    from astor.core.store import TriggerStore
+    from astor.drivers.trades_report import SHEET_COLUMNS, sheet_rows
+
+    trades = round_trips([
+        Fill(at(16), "MRNA", REG, 7, 253.12, 1.0, order_id=1),
+        Fill(at(48), "MRNA", REG, -2, 268.39, 1.0, order_id=2),
+        Fill(at(78), "MRNA", REG, -2, 281.485, 1.0, order_id=3),
+        Fill(at(89), "MRNA", REG, -3, 273.67, 1.0, order_id=4),
+        Fill(at(95), "XYZ", REG, -10, 50.0, 1.0, order_id=5),   # still open: left out
+    ])
+    attach_stops(trades, [{"time": at(15), "symbol": "MRNA", "account": REG, "stop": 241.57,
+                           "limit": None, "source": "enter"}])
+    trades[0].lots[0].rvol, trades[0].lots[0].adr1_pct = 5.37, 8.3
+
+    store = TriggerStore(Path(tempfile.mkdtemp()) / "t.db")
+    store.start_run("r", "live", {})
+    for when, kind, x in [
+        (at(60), "order_stop", {"after": "7@255.00"}),
+        (at(70), "trail_breakeven", {"breakeven": 260.0}),
+        (at(75), "order_stop", {"after": "3@262.00, 4@258.00"}),   # split
+        (at(76), "order_stop", {"after": "7@299.00", "dry_run": True}),   # not real
+        (at(77), "order_stop", {"after": "7@299.00", "ok": False}),       # refused
+    ]:
+        store.record_alert("r", kind, "MRNA", "long", when, 0.0, when,
+                           {"account": REG, "ok": True, "dry_run": False} | x)
+    store.commit()
+    moves = store.stop_moves(at(0), at(400))
+    check("real moves only", [m["stops"] for m in moves], [[255.0], [260.0], [262.0, 258.0]])
+
+    rows, still_open = sheet_rows(trades, moves)
+    check("a row per exit; the open one left out", (len(rows), still_open), (3, 1))
+    cells = [r.split("\t") for r in rows]
+    check("28 columns, A..AB", {len(c) for c in cells}, {len(SHEET_COLUMNS)})
+    col = {name: i for i, name in enumerate("A B C D E F G H I J K L M N O P Q R S T U V W X Y Z AA AB".split())}
+    check("newest exit first", [c[col["N"]] for c in cells], ["273.67", "281.485", "268.39"])
+    check("name, acct, rv20", cells[0][:4], ["MRNA", "reg", "", "5.37"])
+    check("the entry in Pacific time", cells[0][col["I"]], "10/19/26 6:46")
+    check("the exit too", cells[0][col["V"]], "10/19/26 7:59")
+    check("risk from the original stop", cells[0][col["H"]], f"{11.55 / 253.12:.4%}")
+    check("the stop each exit saw: original, moved, split's farthest",
+          [c[col["O"]] for c in cells][::-1], ["241.57", "258", "258"])
+    check("the formulas on their own rows", (cells[0][col["G"]], cells[2][col["G"]]), ("=P2/H2", "=P4/H4"))
+    check("Max l on row 3", cells[1][col["X"]], "=(O3-M3)*L3*J3*AB3-MAX(if($AB3=1,2,6), 2*L3*0.005)")
+    check("yours blank, fx 1", (cells[0][col["E"]], cells[0][col["Z"]], cells[0][col["AB"]]), ("", "", "1"))
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 

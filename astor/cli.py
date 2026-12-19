@@ -42,6 +42,7 @@ import asyncio
 import logging
 import math
 import sqlite3
+import subprocess
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -67,7 +68,7 @@ from astor.core.price_alerts import parse_alert, parse_alert_file, parse_alerts
 from astor.core.scanner import Scanner
 from astor.core.setups import ALL_SETUPS, SETUPS_BY_NAME, pace_label, rev_rvol_threshold
 from astor.core.store import TriggerStore
-from astor.core.trade_log import trading_day
+from astor.core.trade_log import trading_day, trading_day_window
 from astor.drivers import console_io
 from astor.drivers.ibnum import num, num0, o_aux, o_lmt, o_qty
 from astor.drivers.live import _ANSI_GREEN, _ANSI_RED, LiveDriver, _accent, position_pnl
@@ -79,7 +80,13 @@ from astor.drivers.replay import (
     next_trading_session,
     run_replay,
 )
-from astor.drivers.trades_report import format_trades, todays_trades
+from astor.drivers.trades_report import (
+    CARRIED_LOOKBACK,
+    SHEET_FIRST_ROW,
+    format_trades,
+    sheet_rows,
+    todays_trades,
+)
 
 logger = logging.getLogger("astor")
 
@@ -859,13 +866,38 @@ async def cmd_trades(args: argparse.Namespace) -> int:
     await ib.connectAsync(args.host, args.port, clientId=args.client_id, timeout=15, readonly=True)
     try:
         session = date.fromisoformat(args.date) if args.date else trading_day(datetime.now(ET))
-        trades = await todays_trades(ib, TriggerStore(Path(args.db)), session)
+        store = TriggerStore(Path(args.db))
+        trades = await todays_trades(ib, store, session)
         print(f"Trades {session}")
         for line in format_trades(trades, _pnl_color):
             print(line)
+        if args.sheet:
+            start, end = trading_day_window(session, ET)
+            rows, still_open = sheet_rows(trades, store.stop_moves(start - CARRIED_LOOKBACK, end))
+            _to_clipboard(rows, still_open)
     finally:
         ib.disconnect()
     return 0
+
+
+def _to_clipboard(rows: list[str], still_open: int) -> None:
+    """The sheet's rows onto the Mac's clipboard, to paste at the top of
+    the sheet; printed instead where there's no pbcopy."""
+    left = f" ({still_open} still open, left out: their row goes in when they close)" if still_open else ""
+    if not rows:
+        print(f"\n  No exits to copy{left}.")
+        return
+    text = "\n".join(rows) + "\n"
+    try:
+        subprocess.run(["pbcopy"], input=text, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        print("\n" + text)
+        print(f"  {len(rows)} row(s) above, tab-separated{left}.")
+        return
+    print(
+        f"\n  {len(rows)} row(s) copied{left}: insert {len(rows)} row(s) under the sheet's header, "
+        f"click A{SHEET_FIRST_ROW}, paste."
+    )
 
 
 async def cmd_positions(args: argparse.Namespace) -> int:
@@ -2210,6 +2242,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tr.add_argument("--date", default="", help="YYYY-MM-DD; IBKR keeps fills for the current day")
     tr.add_argument("--db", default="data/astor.db")
+    tr.add_argument(
+        "--sheet", action="store_true",
+        help="Also copy the exits to the clipboard as the trading sheet's rows, newest first",
+    )
     tr.add_argument("--host", default="127.0.0.1")
     tr.add_argument("--port", type=int, default=4001)
     # Distinct from every other command's client ID.
