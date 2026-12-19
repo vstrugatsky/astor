@@ -128,6 +128,87 @@ async def _attach_rvol(ib: IB, session: date, trades: list[Trade], cache_dir: Pa
             lot.adr1_pct = lot_range_pct(lot, bars.get(t.symbol, []))
 
 
+# -- the trader's Google Sheet ----------------------------------------------------
+
+PT = ZoneInfo("America/Los_Angeles")  # the sheet's times
+SHEET_FIRST_ROW = 2  # new trades go in at the top, under the header
+
+# The sheet's 28 columns, A..AB: a value astor knows, a formula of the
+# sheet's own ({r}: the row), or "" for the trader's own (cap, grade,
+# sleep, day/swing, method, notes). The formulas are copied from the sheet
+# (2026-12-19) -- a paste writes every cell it covers, so they go in too.
+SHEET_COLUMNS = (
+    "name", "acct", "", "rv20", "", "",
+    "=P{r}/H{r}",                                      # G  R:R, price-based
+    "risk", "bought", "si", "", "qty", "entry", "curr", "stop",
+    "=(N{r}-M{r})/M{r}*J{r}",                          # P  Gain
+    "=M{r}+M{r}*3*H{r}*J{r}",                          # Q  3R
+    "=max(0,($M{r}-$O{r})*J{r}/$M{r})",                # R  M-loss
+    "", "adr",
+    "=L{r}*N{r}*AB{r}",                                # U  Pos
+    "sold",
+    "=($N{r}-$M{r})*$L{r}*$J{r}*$AB{r}-MAX(if($AB{r}=1,2,6), 2*L{r}*0.005)",  # W  P&L
+    "=(O{r}-M{r})*L{r}*J{r}*AB{r}-MAX(if($AB{r}=1,2,6), 2*L{r}*0.005)",       # X  Max l
+    "=NETWORKDAYS(I:I, if(isblank(V:V), today(), V:V))",                      # Y  D
+    "", "", "fx",
+)
+
+
+def stop_at(moves: list[dict], t: Trade, lot, when: datetime) -> float | None:
+    """The stop in force at `when`: the last one astor moved it to since
+    the lot's entry, else the one it was sent with. Of a split stop's
+    prices, the farthest from the entry -- what was at risk."""
+    mine = [
+        m for m in moves
+        if m["symbol"] == t.symbol and m["account"] == t.account and m["time"] <= when
+        and (lot.time is None or m["time"] >= lot.time)
+    ]
+    if not mine:
+        return lot.stop
+    stops = mine[-1]["stops"]
+    return min(stops) if t.direction == "long" else max(stops)
+
+
+def _sheet_time(at: datetime) -> str:
+    at = at.astimezone(PT)
+    return f"{at.month}/{at.day}/{at:%y} {at.hour}:{at:%M}"
+
+
+def sheet_rows(trades: list[Trade], moves: list[dict]) -> tuple[list[str], int]:
+    """The day's exits as the sheet's rows, tab-separated, newest first --
+    one per exit order, as the sheet keeps partial exits -- and how many
+    lots are still open (left out: their row goes in when they close)."""
+    exits = []
+    still_open = 0
+    for t in trades:
+        for lot in t.lots:
+            still_open += lot.remaining > 1e-9
+            for e in lot.exits:
+                exits.append((t, lot, e))
+    exits.sort(key=lambda x: (x[1].time or x[2].time, x[2].time), reverse=True)
+    rows = []
+    for i, (t, lot, e) in enumerate(exits):
+        stop = stop_at(moves, t, lot, e.time)
+        values = {
+            "name": t.symbol,
+            "acct": _alias(t.account),
+            "rv20": f"{lot.rvol:.2f}" if lot.rvol is not None else "",
+            "risk": f"{abs(lot.price - lot.stop) / lot.price:.4%}" if lot.price and lot.stop else "",
+            "bought": _sheet_time(lot.time) if lot.time else "",
+            "si": "1" if t.direction == "long" else "-1",
+            "qty": f"{e.shares:g}",
+            "entry": _num(lot.price) if lot.price is not None else "",
+            "curr": _num(e.price),
+            "stop": _num(stop) if stop is not None else "",
+            "adr": f"{lot.adr1_pct:.2f}%" if lot.adr1_pct is not None else "",
+            "sold": _sheet_time(e.time),
+            "fx": "1",  # USD
+        }
+        r = SHEET_FIRST_ROW + i
+        rows.append("\t".join(c.format(r=r) if c.startswith("=") else values.get(c, "") for c in SHEET_COLUMNS))
+    return rows, still_open
+
+
 def _prices(ps: list[float]) -> str:
     """One working order's price, or a split stop's, '/' between."""
     return "/".join(f"{p:.2f}" for p in ps) or "none"
