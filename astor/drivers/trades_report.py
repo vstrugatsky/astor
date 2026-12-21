@@ -30,6 +30,7 @@ from astor.core.trade_log import (
     trading_day,
     trading_day_window,
 )
+from astor.drivers.ibnum import num, num0, o_aux, o_lmt
 from astor.drivers.orders import profit_takers, protective_stops, working_orders
 from astor.drivers.replay import ReplayDriver
 
@@ -62,19 +63,19 @@ async def todays_trades(
         if all(f.commissionReport.currency for f in ib.fills()):
             break
         await asyncio.sleep(0.25)
-    commission = {f.execution.execId: f.commissionReport.commission or 0.0 for f in ib.fills()}
+    commission = {f.execution.execId: num0(f.commissionReport.commissionAndFees) for f in ib.fills()}
     fills = [
         Fill(
             f.execution.time.astimezone(ET), f.contract.symbol, f.execution.acctNumber,
-            f.execution.shares if f.execution.side == "BOT" else -f.execution.shares,
-            f.execution.price, commission.get(f.execution.execId, 0.0), f.execution.permId,
+            num0(f.execution.shares) if f.execution.side == "BOT" else -num0(f.execution.shares),
+            num(f.execution.price), commission.get(f.execution.execId, 0.0), f.execution.permId,
         )
         for f in answered
         if f.contract.secType == "STK" and trading_day(f.execution.time.astimezone(ET)) == session
     ]
     # Where each position stood before today's first fill: now, less today.
     positions = await ib.reqPositionsAsync()
-    now = {(p.contract.symbol, p.account): p.position for p in positions}
+    now = {(p.contract.symbol, p.account): num0(p.position) for p in positions}
     net: dict[tuple[str, str], float] = {}
     for f in fills:
         net[f.symbol, f.account] = net.get((f.symbol, f.account), 0.0) + f.shares
@@ -84,7 +85,7 @@ async def todays_trades(
     attach_stops(trades, store.stop_records(start, end))
     attach_carried(
         trades, store.earlier_entries(session - CARRIED_LOOKBACK, start),
-        {(p.contract.symbol, p.account): p.avgCost for p in positions if p.position},
+        {(p.contract.symbol, p.account): num(p.avgCost) for p in positions if num0(p.position)},
     )
     attach_working(trades, await ib.reqAllOpenOrdersAsync())
     await _attach_rvol(ib, session, trades, cache_dir)
@@ -99,8 +100,8 @@ def attach_working(trades: list[Trade], open_orders: list) -> None:
             continue
         working = working_orders(open_orders, t.symbol, t.account)
         side = "SELL" if t.direction == "long" else "BUY"
-        t.stops_now = sorted(o.order.auxPrice for o in protective_stops(working, side))
-        t.targets_now = sorted(o.order.lmtPrice for o in profit_takers(working, side))
+        t.stops_now = sorted(o_aux(o.order) for o in protective_stops(working, side))
+        t.targets_now = sorted(o_lmt(o.order) for o in profit_takers(working, side))
 
 
 async def _attach_rvol(ib: IB, session: date, trades: list[Trade], cache_dir: Path) -> None:

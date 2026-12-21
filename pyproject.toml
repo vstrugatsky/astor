@@ -3,7 +3,7 @@ name = "astor"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "ib-async==2.1.0",
+    "ib-async==3.1.0",
     "tzdata",
 ]
 

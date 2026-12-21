@@ -79,6 +79,7 @@ from astor.core.types import (
     Trigger,
 )
 from astor.drivers import console_io
+from astor.drivers.ibnum import float_bars, num, num0, o_aux, o_lmt, o_qty
 from astor.drivers.orders import (
     EOD_ADAPTIVE_PRIORITY,
     OrderDesk,
@@ -106,20 +107,6 @@ from astor.drivers.shortable import ShortableList
 logger = logging.getLogger(__name__)
 
 RTH_OPEN = time(9, 30)
-# IBKR's overnight session (EARLY+DAY in IBKR Desktop): outside it, an
-# outsideRth limit works; inside it, only one sent with includeEarly, which
-# needs IB Gateway 10.53 and ib_async 3 -- astor doesn't send it yet.
-OVERNIGHT_FROM, OVERNIGHT_TO = time(20, 0), time(4, 0)
-OVERNIGHT_WARNING = (
-    "overnight: astor can't send EARLY+DAY yet -- this waits until 4:00 ET;"
-    " for now use IBKR Desktop"
-)
-
-
-def is_overnight(now: datetime) -> bool:
-    """`now` (ET) in the overnight session, 20:00 to 4:00 -- including
-    the 20:00-21:00 break, when nothing trades either."""
-    return now.time() >= OVERNIGHT_FROM or now.time() < OVERNIGHT_TO
 # ORB: how long after the range ends before its bars are read, and how
 # many reads (half a second apart) to wait for the last minute's bar
 ORB_SETTLE_SECONDS = 1.0
@@ -593,11 +580,11 @@ class ExitPlanned:
 
 
 def _fmt_stops(stops: list) -> str:
-    return ", ".join(f"{t.order.totalQuantity:g}@{t.order.auxPrice:.2f}" for t in stops)
+    return ", ".join(f"{o_qty(t.order):g}@{o_aux(t.order):.2f}" for t in stops)
 
 
 def _fmt_targets(targets: list) -> str:
-    return ", ".join(f"{t.order.totalQuantity:g}@{t.order.lmtPrice:.2f}" for t in targets)
+    return ", ".join(f"{o_qty(t.order):g}@{o_lmt(t.order):.2f}" for t in targets)
 
 
 @dataclass
@@ -771,8 +758,8 @@ async def resolve_open_trade(
     if len(positions) != 1:
         return None
     pos = positions[0]
-    entry = pos.avgCost
-    long = pos.position > 0
+    entry = num(pos.avgCost)
+    long = num0(pos.position) > 0
     exit_side = "SELL" if long else "BUY"
 
     open_trades = await ib.reqAllOpenOrdersAsync()
@@ -786,7 +773,7 @@ async def resolve_open_trade(
     ]
     if len(stops) != 1:
         return None
-    stop = stops[0].auxPrice
+    stop = o_aux(stops[0])
     mkt = await _position_mark(ib, pos)
     if mkt and ((stop > mkt) if long else (stop < mkt)):
         return None
@@ -800,7 +787,7 @@ def opening_fill_time(held: float, fills: list[Fill]) -> datetime | None:
     None if `fills` never get it there."""
     remaining = held
     for f in sorted(fills, key=lambda f: f.time, reverse=True):
-        remaining -= f.execution.shares if f.execution.side == "BOT" else -f.execution.shares
+        remaining -= num0(f.execution.shares) if f.execution.side == "BOT" else -num0(f.execution.shares)
         if round(remaining, 6) == 0 or (remaining > 0) != (held > 0):
             return f.time.astimezone(ET)
     return None
@@ -826,7 +813,7 @@ def _half_spread_of(t: Ticker | None) -> float | None:
 
 def held_positions(ib: IB, symbol: str) -> list[Position]:
     """Every open position in `symbol`, one per account holding it."""
-    return [p for p in ib.positions() if p.contract.symbol == symbol and p.position != 0]
+    return [p for p in ib.positions() if p.contract.symbol == symbol and num0(p.position) != 0]
 
 
 async def _position_mark(ib: IB, pos: Position) -> float | None:
@@ -839,7 +826,7 @@ async def _position_mark(ib: IB, pos: Position) -> float | None:
     either: outside RTH it has no last price.
     """
     pnl = await position_pnl(ib, pos)
-    return pnl.value / pos.position if pnl is not None else None
+    return pnl.value / num0(pos.position) if pnl is not None else None
 
 
 async def position_pnl(ib: IB, pos: Position, timeout: float = 3.0) -> PnLSingle | None:
@@ -856,7 +843,8 @@ async def position_pnl(ib: IB, pos: Position, timeout: float = 3.0) -> PnLSingle
     pnl = ib.reqPnLSingle(pos.account, "", pos.contract.conId)
     try:
         deadline = asyncio.get_running_loop().time() + timeout
-        while not math.isfinite(pnl.value):
+        # 3.x leaves an unset value None (2.x: NaN)
+        while pnl.value is None or not math.isfinite(pnl.value):
             if asyncio.get_running_loop().time() > deadline:
                 return None
             await asyncio.sleep(0.1)
@@ -1067,7 +1055,7 @@ class LiveDriver:
         or exited by trail. Without this the trade lingers: `track` keeps
         alerting on it, and a re-entry reads as an add to it (CCXI
         2026-10-14, stopped out and re-entered)."""
-        if pos.position != 0:
+        if num0(pos.position) != 0:
             return
         try:
             sym = pos.contract.symbol
@@ -1097,7 +1085,7 @@ class LiveDriver:
         Used only to mark alerts -- one on something already held is a
         different read (add, exit, or sit) from one on a fresh name.
         """
-        return {p.contract.symbol for p in self.ib.positions() if p.position}
+        return {p.contract.symbol for p in self.ib.positions() if num0(p.position)}
 
     def symbol_count(self) -> int:
         return len(self._pending) + len(self._subs)
@@ -1213,7 +1201,7 @@ class LiveDriver:
         held = [p for p in held_positions(self.ib, symbol) if p.account == (account or t.account)]
         if len(held) != 1 or (held[0].position > 0) != (t.direction == "long"):
             return None
-        if abs(held[0].avgCost - t.entry) > RETIRED_ENTRY_PCT / 100 * t.entry:
+        if abs(num0(held[0].avgCost) - t.entry) > RETIRED_ENTRY_PCT / 100 * t.entry:
             return None
         return t
 
@@ -1647,7 +1635,7 @@ class LiveDriver:
             borrow = self._borrow_problem(alert.symbol) if alert.direction == "short" else None
             sign = 1 if alert.direction == "long" else -1
             take_profits = isinstance(alert, CapitulationAlert) and any(
-                p.position * sign < 0 for p in held_positions(self.ib, alert.symbol)
+                num0(p.position) * sign < 0 for p in held_positions(self.ib, alert.symbol)
             )
             _print_setup_alert(alert, held, bell, slip, borrow, take_profits)
 
@@ -1659,7 +1647,7 @@ class LiveDriver:
         return RTH_OPEN <= now.time() < close
 
     def _held(self, symbol: str, account: str) -> float:
-        return sum(p.position for p in held_positions(self.ib, symbol) if p.account == account)
+        return sum(num0(p.position) for p in held_positions(self.ib, symbol) if p.account == account)
 
     # -- Trader's Mate: the checklist --------------------------------------
 
@@ -1832,8 +1820,8 @@ class LiveDriver:
             if pos is None:
                 return f"be needs a {sym} position to take breakeven from"
             known = self._known_trade(sym, pos.account)
-            entry = known.entry if known is not None else pos.avgCost
-            long = pos.position > 0
+            entry = known.entry if known is not None else num(pos.avgCost)
+            long = num0(pos.position) > 0
             return breakeven_price(TrackedTrade(sym, entry, entry - 1 if long else entry + 1, pos.account))
         contract = await self._contract(sym)
         if contract is None:
@@ -2018,14 +2006,12 @@ class LiveDriver:
         # whenever the other side is held, in either account.
         sign = 1 if req.direction == "long" else -1
         for p in held_positions(self.ib, req.symbol):
-            if p.position * sign < 0:
-                side = "long" if p.position > 0 else "short"
+            if num0(p.position) * sign < 0:
+                side = "long" if num0(p.position) > 0 else "short"
                 notes.append(_bold(
-                    f"you are {side} {abs(p.position):g} in {_account_tag(p.account).strip(' []')}"
+                    f"you are {side} {abs(num0(p.position)):g} in {_account_tag(p.account).strip(' []')}"
                     f" -- this opens a {req.direction}; 'exit {req.symbol}' closes"
                 ))
-        if req.order_type == "LMT" and is_overnight(datetime.now(ET)):
-            notes.append(_accent(OVERNIGHT_WARNING, _ANSI_RED))
         if not in_rth:
             notes.append({
                 "MKT": "queued for the open",
@@ -2042,25 +2028,26 @@ class LiveDriver:
         ref, slip = _worst_entry(req, market, half)
         size = f", {_bold(f'~${req.qty * ref:,.0f}')}" if ref else ""
         stop = (
-            f", stop {child.auxPrice:.2f} {_r_text(ref, abs(ref - child.auxPrice))}"
-            f" (risk {_bold(f'${trade_risk(req.qty, ref, child.auxPrice, slip):,.0f}')})"
+            f", stop {o_aux(child):.2f} {_r_text(ref, abs(ref - o_aux(child)))}"
+            f" (risk {_bold(f'${trade_risk(req.qty, ref, o_aux(child), slip):,.0f}')})"
             if child is not None and ref else
-            f", stop {child.auxPrice:.2f}" if child is not None else f", {_accent(_bold('NO stop'), _ANSI_RED)}"
+            f", stop {o_aux(child):.2f}" if child is not None else f", {_accent(_bold('NO stop'), _ANSI_RED)}"
         )
         adaptive_lmt = req.order_type == "LMT" and parent.algoStrategy == "Adaptive"
+        # Lazily: an unset price is None in ib_async 3, which won't format
         kind = {
-            "ADN": "Adaptive",
-            "ADU": _bold("Adaptive Urgent"),
-            "LMT": (
-                (_bold("Adaptive Urgent") if req.urgent else "Adaptive") + f" LMT {parent.lmtPrice:.2f}"
-                if adaptive_lmt else f"LMT {parent.lmtPrice:.2f}"
+            "ADN": lambda: "Adaptive",
+            "ADU": lambda: _bold("Adaptive Urgent"),
+            "LMT": lambda: (
+                (_bold("Adaptive Urgent") if req.urgent else "Adaptive") + f" LMT {o_lmt(parent):.2f}"
+                if adaptive_lmt else f"LMT {o_lmt(parent):.2f}"
             ),
-            "STP": f"STP {parent.auxPrice:.2f}",
-            "STP LMT": f"STP {parent.auxPrice:.2f} LMT {parent.lmtPrice:.2f}",
-        }.get(req.order_type, req.order_type)
+            "STP": lambda: f"STP {o_aux(parent):.2f}",
+            "STP LMT": lambda: f"STP {o_aux(parent):.2f} LMT {o_lmt(parent):.2f}",
+        }.get(req.order_type, lambda: req.order_type)()
         if target is not None:
             r_label = f" ({req.target_r:g}R)" if req.target_r is not None else ""
-            stop += f", target {_bold(f'{target.lmtPrice:.2f}')}{r_label}"
+            stop += f", target {_bold(f'{o_lmt(target):.2f}')}{r_label}"
         elif child is not None:
             stop += ", no target"
         mkt = f"  [market {market:.2f}]" if market is not None else ""
@@ -2102,20 +2089,20 @@ class LiveDriver:
                 await asyncio.sleep(0.5)
             s = pt.orderStatus
             if s.status != "Filled":
-                part = f" after {s.filled:g} filled -- not tracked" if s.filled else ""
+                part = f" after {num0(s.filled):g} filled -- not tracked" if num0(s.filled) else ""
                 _print_order_notice(sym, f"entry {s.status.lower()}{part}")
                 return
-            fill = s.avgFillPrice
+            fill = num(s.avgFillPrice)
             self._record_order(
                 store, run_id, "order_fill", sym, ticket.req.direction, fill, Outcome(True, "filled"),
-                {"account": ticket.account, "qty": s.filled},
+                {"account": ticket.account, "qty": num0(s.filled)},
             )
-            shares = s.filled if ticket.req.direction == "long" else -s.filled
+            shares = num0(s.filled) if ticket.req.direction == "long" else -num0(s.filled)
 
             def filled(then: str) -> None:
                 _print_fill_notice(sym, shares, fill, then)
 
-            stop = ct.order.auxPrice if ct is not None and ct.orderStatus.status in ("PreSubmitted", "Submitted") else None
+            stop = o_aux(ct.order) if ct is not None and ct.orderStatus.status in ("PreSubmitted", "Submitted") else None
             if stop is None:
                 filled("no working stop -- not tracked")
                 return
@@ -2151,8 +2138,8 @@ class LiveDriver:
         if pos is None:
             return f"No {sym} position in {account}."
         known = self._known_trade(sym, account)
-        entry = known.entry if known is not None else pos.avgCost
-        long = pos.position > 0
+        entry = known.entry if known is not None else num(pos.avgCost)
+        long = num0(pos.position) > 0
         # Direction comes from stop vs. entry: any stop on the losing side.
         trade = TrackedTrade(sym, entry, entry - 1 if long else entry + 1, account)
         outcome = await self.executor.move_stop_to_breakeven(trade)
@@ -2205,7 +2192,7 @@ class LiveDriver:
                 return f"{sym} isn't filled yet: its stop can be moved, but split only once held."
             exit_side = stops[0].order.action
             long = exit_side == "SELL"
-            tranches = [(stops[0].order.totalQuantity, prices[0])]
+            tranches = [(o_qty(stops[0].order), prices[0])]
         if why := self._unbound(stops):
             return why
         contract = stops[0].contract if stops else await self._contract(sym)
@@ -2269,9 +2256,9 @@ class LiveDriver:
                 return f"No {sym} position, and no pending entry with a target, in {account}."
             long = targets[0].order.action == "SELL"
             parent = parents[targets[0].order.parentId].order
-            entry = next((p for p in (parent.lmtPrice, parent.auxPrice)
+            entry = next((p for p in (o_lmt(parent), o_aux(parent))
                           if p is not None and 0 < p < 1e300), None)
-            stop = next((t.order.auxPrice for t in kids if t.order.orderType == "STP"), None)
+            stop = next((o_aux(t.order) for t in kids if t.order.orderType == "STP"), None)
         if not targets:
             return (f"{sym} has no target. One is set at entry ('buy ... target 2r'); adding one"
                     " to an open trade isn't supported yet.")
@@ -2386,8 +2373,6 @@ class LiveDriver:
             f"{'' if whole else f' of {abs(held):g}'} {kind}"
             f"  [{_account_tag(account).strip(' []')}]; {stop_text}"
             + ("; ends track/trail" if whole and tracked else "")
-            + (f"; {_accent(OVERNIGHT_WARNING, _ANSI_RED)}"
-               if req.order_type == "LMT" and is_overnight(datetime.now(ET)) else "")
         )
         return ExitPlanned(account, long, n, whole, stops, working, summary)
 
@@ -2462,7 +2447,7 @@ class LiveDriver:
         entry (IBKR's average cost), IB's own mark, gain/loss, the stops
         protecting it, and whether track or trail has it."""
         held = sorted(
-            (p for p in self.ib.positions() if p.position),
+            (p for p in self.ib.positions() if num0(p.position)),
             key=lambda p: (p.contract.symbol, p.account),
         )
         if not held:
@@ -2476,24 +2461,24 @@ class LiveDriver:
             f"{'G/L %':>7} {'G/L $':>9}  STOPS"
         ]
         for p, pnl in zip(held, pnls, strict=True):
-            sym, long = p.contract.symbol, p.position > 0
-            mark = pnl.value / p.position if pnl is not None and pnl.position else None
+            sym, long = p.contract.symbol, num0(p.position) > 0
+            mark = pnl.value / num0(p.position) if pnl is not None and num0(pnl.position) else None
             if mark is not None:
-                pct = (mark - p.avgCost) / p.avgCost * (1 if long else -1) * 100
+                pct = (mark - num(p.avgCost)) / num(p.avgCost) * (1 if long else -1) * 100
                 color = _ANSI_GREEN if pct >= 0 else _ANSI_RED
                 gl = _accent(f"{pct:+.2f}%".rjust(7), color)
-                dollars = f"{pnl.unrealizedPnL:>+9,.0f}"
+                dollars = f"{num0(pnl.unrealizedPnL):>+9,.0f}"
             else:
                 gl, dollars = f"{'n/a':>7}", f"{'':>9}"
             stops = protective_stops(
                 working_orders(open_trades, sym, p.account), "SELL" if long else "BUY"
             )
-            covered = sum(t.order.totalQuantity for t in stops)
+            covered = sum(o_qty(t.order) for t in stops)
             stop_text = ", ".join(
-                f"{t.order.totalQuantity:g}@{t.order.auxPrice:.2f}" for t in stops
+                f"{o_qty(t.order):g}@{o_aux(t.order):.2f}" for t in stops
             ) or _accent("NONE", _ANSI_RED)
-            if stops and covered < abs(p.position):
-                stop_text += _accent(f" ({abs(p.position) - covered:g} unprotected)", _ANSI_RED)
+            if stops and covered < abs(num0(p.position)):
+                stop_text += _accent(f" ({abs(num0(p.position)) - covered:g} unprotected)", _ANSI_RED)
             targets = profit_takers(
                 working_orders(open_trades, sym, p.account), "SELL" if long else "BUY"
             )
@@ -2505,7 +2490,7 @@ class LiveDriver:
             ]
             lines.append(
                 f"  {_symbol(sym)} {_account_tag(p.account).strip(' []') or p.account:<4} "
-                f"{p.position:>+7g} {p.avgCost:>9.2f} "
+                f"{num0(p.position):>+7g} {num(p.avgCost):>9.2f} "
                 f"{f'{mark:.2f}' if mark is not None else 'n/a':>9} {gl} {dollars}  {stop_text}"
                 + (f"  [{', '.join(rules)}]" if rules else "")
             )
@@ -2573,7 +2558,7 @@ class LiveDriver:
                     formatDate=1,
                     timeout=BACKFILL_TIMEOUT,
                 )
-            for b in bars or []:
+            for b in float_bars(bars):
                 bar_event = self._to_bar_event(symbol, b)
                 if bar_event is None:
                     continue
@@ -2590,11 +2575,11 @@ class LiveDriver:
             symbol=symbol,
             start=start,
             end=start + timedelta(seconds=self.bar_seconds),
-            open=float(ib_bar.open),
-            high=float(ib_bar.high),
-            low=float(ib_bar.low),
-            close=float(ib_bar.close),
-            volume=float(ib_bar.volume),
+            open=num0(ib_bar.open),
+            high=num0(ib_bar.high),
+            low=num0(ib_bar.low),
+            close=num0(ib_bar.close),
+            volume=num0(ib_bar.volume),
         )
 
     async def _subscribe(

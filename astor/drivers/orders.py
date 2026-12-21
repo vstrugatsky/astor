@@ -45,11 +45,36 @@ import copy
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, time
+from zoneinfo import ZoneInfo
 
 from ib_async import IB, Contract, Order, TagValue, Trade
 
 from astor.core.order_entry import ADAPTIVE, EnterRequest
 from astor.core.tracking import TrackedTrade
+from astor.drivers.ibnum import dec, num, num0, o_aux, o_lmt, o_qty
+
+ET = ZoneInfo("America/New_York")
+
+# IBKR's overnight session, 20:00 to 4:00 ET: a limit sent in it works there
+# only with includeEarly -- EARLY+DAY in IBKR Desktop, which needs IB Gateway
+# 10.53 -- and outsideRth alone waits until 4:00 (2026-12-14). Outside it
+# the day's EARLY session is over, so the flag would change nothing.
+OVERNIGHT_FROM, OVERNIGHT_TO = time(20, 0), time(4, 0)
+
+
+def is_overnight(now: datetime) -> bool:
+    """`now` (ET) in the overnight session, 20:00 to 4:00 -- including
+    the 20:00-21:00 break, when nothing trades either."""
+    return now.time() >= OVERNIGHT_FROM or now.time() < OVERNIGHT_TO
+
+
+def _outside_rth(order: Order, now: datetime | None) -> None:
+    """A limit that works outside regular hours: pre- and after-market,
+    and overnight when sent overnight."""
+    order.outsideRth = True
+    order.includeEarly = is_overnight(now or datetime.now(ET))
+
 
 # How long IBKR gets to confirm a modify, a cancel or a new order before it
 # counts as failed. Each took under a second against the gateway.
@@ -158,7 +183,7 @@ async def fresh_position(ib: IB, symbol: str, account: str) -> float:
     order, so any fill it reported first is in this answer."""
     positions = await asyncio.wait_for(ib.reqPositionsAsync(), CONFIRM_TIMEOUT)
     return sum(
-        p.position for p in positions
+        num0(p.position) for p in positions
         if p.account == account and p.contract.symbol == symbol
     )
 
@@ -198,22 +223,22 @@ def unbound_problem(trades: list[Trade]) -> str | None:
 
 def _describe_one(o: Order) -> str:
     if o.orderType == "STP":
-        return f"{o.totalQuantity:g}@{o.auxPrice:.2f} stop"
+        return f"{o_qty(o):g}@{o_aux(o):.2f} stop"
     if o.orderType == "LMT":
-        return f"{o.action} {o.totalQuantity:g} LMT {o.lmtPrice:.2f}"
-    return f"{o.action} {o.totalQuantity:g} {o.orderType}"
+        return f"{o.action} {o_qty(o):g} LMT {o_lmt(o):.2f}"
+    return f"{o.action} {o_qty(o):g} {o.orderType}"
 
 
 def _fmt_prices(stops: list[Trade]) -> str:
-    return ", ".join(f"{t.order.totalQuantity:g}@{t.order.auxPrice:.2f}" for t in stops)
+    return ", ".join(f"{o_qty(t.order):g}@{o_aux(t.order):.2f}" for t in stops)
 
 
 def _fmt_targets(targets: list[Trade]) -> str:
-    return ", ".join(f"{t.order.totalQuantity:g}@{t.order.lmtPrice:.2f}" for t in targets)
+    return ", ".join(f"{o_qty(t.order):g}@{o_lmt(t.order):.2f}" for t in targets)
 
 
 def entry_orders(
-    req: EnterRequest, account: str, in_rth: bool = True
+    req: EnterRequest, account: str, in_rth: bool = True, now: datetime | None = None
 ) -> tuple[Order, Order | None, Order | None]:
     """The entry, DAY, and attached to it the stop loss and the profit
     taker (`req.target`), both GTC. IBKR holds attached orders until the
@@ -235,27 +260,32 @@ def entry_orders(
         _adaptive(parent, ADAPTIVE[req.order_type])
     elif req.order_type == "LMT":
         parent.orderType = "LMT"
-        parent.lmtPrice = req.price
+        parent.lmtPrice = dec(req.price)
         if in_rth:
             parent.algoStrategy = "Adaptive"
             parent.algoParams = [TagValue("adaptivePriority", "Urgent" if req.urgent else "Normal")]
         else:
-            parent.outsideRth = True
+            _outside_rth(parent, now)
     elif req.order_type == "STP LMT":
         parent.orderType = "STP LMT"
-        parent.auxPrice = req.price
-        parent.lmtPrice = req.cap
+        parent.auxPrice = dec(req.price)
+        parent.lmtPrice = dec(req.cap)
     else:
         parent.orderType = req.order_type
         if req.order_type == "STP":
-            parent.auxPrice = req.price
+            parent.auxPrice = dec(req.price)
     exit_side = "SELL" if req.action == "BUY" else "BUY"
+    # The target works in every session, overnight too (EARLY+GTC): a
+    # limit at the trader's price, so a thin print fills it no worse. The
+    # stop waits for regular hours, where a thin print can't set it off.
     target = None if req.target is None else Order(
         action=exit_side,
         totalQuantity=req.qty,
         orderType="LMT",
         lmtPrice=req.target,
         tif="GTC",
+        outsideRth=True,
+        includeEarly=True,
         account=account,
     )
     if req.stop is None:
@@ -273,7 +303,7 @@ def entry_orders(
 
 def exit_order(
     action: str, qty: float, account: str, order_type: str = "ADN",
-    price: float | None = None, priority: str | None = None,
+    price: float | None = None, priority: str | None = None, now: datetime | None = None,
 ) -> Order:
     """A DAY exit. An LMT exit is allowed outside regular hours -- the one
     exit that can be, since MKT and Adaptive only work in them. `priority`
@@ -283,8 +313,8 @@ def exit_order(
         _adaptive(order, priority or ADAPTIVE[order_type])
     elif order_type == "LMT":
         order.orderType = "LMT"
-        order.lmtPrice = price
-        order.outsideRth = True
+        order.lmtPrice = dec(price)
+        _outside_rth(order, now)
     else:
         order.orderType = "MKT"
     return order
@@ -293,18 +323,20 @@ def exit_order(
 def describe_order(o: Order) -> str:
     priority = f" ({o.algoParams[0].value})" if o.algoParams else ""
     if o.algoStrategy == "Adaptive" and o.orderType == "LMT":
-        kind = f"Adaptive LMT {o.lmtPrice:.2f}{priority}"
+        kind = f"Adaptive LMT {o_lmt(o):.2f}{priority}"
     elif o.algoStrategy == "Adaptive":
         kind = f"Adaptive market{priority}"
     elif o.orderType == "LMT":
-        kind = f"LMT {o.lmtPrice:.2f}"
+        kind = f"LMT {o_lmt(o):.2f}"
     elif o.orderType == "STP":
-        kind = f"STP {o.auxPrice:.2f}"
+        kind = f"STP {o_aux(o):.2f}"
     elif o.orderType == "STP LMT":
-        kind = f"STP {o.auxPrice:.2f} LMT {o.lmtPrice:.2f}"
+        kind = f"STP {o_aux(o):.2f} LMT {o_lmt(o):.2f}"
     else:
         kind = o.orderType
-    return f"{o.action} {o.totalQuantity:g} {kind} {o.tif}"
+    # as IBKR Desktop names it
+    tif = f"EARLY+{o.tif}" if getattr(o, "includeEarly", False) else o.tif
+    return f"{o.action} {o_qty(o):g} {kind} {tif}"
 
 
 class _OrderBase:
@@ -344,20 +376,20 @@ class _OrderBase:
         # echoed.
         m.transmit = True
         if price is not None:
-            m.auxPrice = price
+            m.auxPrice = dec(price)
         if lmt is not None:
-            m.lmtPrice = lmt
+            m.lmtPrice = dec(lmt)
         if qty is not None:
-            m.totalQuantity = qty
+            m.totalQuantity = dec(qty)
         self.ib.placeOrder(t.contract, m)
 
         # Only what changed is compared: IBKR's echo of a field never set
         # (a stop's limit) needn't match the copy's.
         def echoed() -> bool:
             return (
-                (price is None or abs(t.order.auxPrice - m.auxPrice) < 1e-9)
-                and (lmt is None or abs(t.order.lmtPrice - m.lmtPrice) < 1e-9)
-                and t.order.totalQuantity == m.totalQuantity
+                (price is None or abs(o_aux(t.order) - o_aux(m)) < 1e-9)
+                and (lmt is None or abs(o_lmt(t.order) - o_lmt(m)) < 1e-9)
+                and o_qty(t.order) == o_qty(m)
             )
 
         await _wait_for(lambda: echoed() or bool(_errors_since(t, n)))
@@ -391,7 +423,7 @@ class _OrderBase:
 
     async def _restore(self, stops: list[Trade]) -> bool:
         placed = [
-            await self._place_stop(t.contract, t.order, t.order.totalQuantity, t.order.auxPrice)
+            await self._place_stop(t.contract, t.order, o_qty(t.order), o_aux(t.order))
             for t in stops
         ]
         return await _wait_for(lambda: all(t.orderStatus.status in _WORKING for t in placed))
@@ -425,9 +457,9 @@ class _OrderBase:
         held = abs(await fresh_position(self.ib, gone[0].contract.symbol, gone[0].order.account))
         replaced = {}
         for s in gone:
-            qty = min(s.order.totalQuantity, held)
+            qty = min(o_qty(s.order), held)
             if qty > 0:
-                replaced[s.order.orderId] = await self._place_stop(s.contract, s.order, qty, s.order.auxPrice)
+                replaced[s.order.orderId] = await self._place_stop(s.contract, s.order, qty, o_aux(s.order))
         ok = await _wait_for(lambda: all(t.orderStatus.status in _WORKING for t in replaced.values()))
         prices = _fmt_prices(gone)
         if not ok:
@@ -517,13 +549,13 @@ class _OrderBase:
         s = t.orderStatus
         if filled:
             self.notify_fill(
-                symbol, s.filled if t.order.action == "BUY" else -s.filled, s.avgFillPrice
+                symbol, num0(s.filled) if t.order.action == "BUY" else -num0(s.filled), num(s.avgFillPrice)
             )
         else:
             self.notify(
                 symbol,
                 f"exit still {s.status} after {FILL_REPORT_TIMEOUT:.0f}s "
-                f"({s.filled:g} of {t.order.totalQuantity:g} filled)",
+                f"({num0(s.filled):g} of {o_qty(t.order):g} filled)",
             )
 
     # -- shared by trail and the console: whole and partial exits ---------
@@ -556,8 +588,8 @@ class _OrderBase:
             return Outcome(False, f"target {listed} cancelled, but {lost}")
         # Filled in part, then cancelled: what's left is held, the stop cut
         # to match -- the caller reads the position fresh.
-        part = [t for t in cancelled if t.orderStatus.filled]
-        note = f" ({', '.join(f'{t.orderStatus.filled:g} filled first' for t in part)})" if part else ""
+        part = [t for t in cancelled if num0(t.orderStatus.filled)]
+        note = f" ({', '.join(f'{num0(t.orderStatus.filled):g} filled first' for t in part)})" if part else ""
         if replaced:
             note += f" (its stop went with it, placed again at {_fmt_prices(list(replaced.values()))})"
         return Outcome(True, f"target {listed} cancelled{note}", {"target_cancelled": listed})
@@ -599,8 +631,8 @@ class _OrderBase:
             return Outcome(False, f"{lead}NOT exited: {why}")
         extras = {
             "qty": qty,
-            "stop_cancelled": stops[0].order.auxPrice if len(stops) == 1
-            else [t.order.auxPrice for t in stops],
+            "stop_cancelled": o_aux(stops[0].order) if len(stops) == 1
+            else [o_aux(t.order) for t in stops],
             "priority": priority,
         } | (dropped.extras if dropped is not None else {})
         order = exit_order(action, qty, trade.account or "", "ADN", priority=priority)
@@ -652,21 +684,21 @@ class _OrderBase:
                 restored = await self._uncut(done, before)
                 return Outcome(False, f"NOT sold: {why}"
                                + ("" if restored else " -- stops NOT restored, CHECK THE POSITION"))
-            excess = sum(t.order.totalQuantity for t in stops) - (held - n)
+            excess = sum(o_qty(t.order) for t in stops) - (held - n)
             if excess <= 0:
                 break
             # Furthest from the price first: the lowest stop under a long.
             cuts: list[tuple[Trade, float]] = []
-            for t in sorted(stops, key=lambda t: t.order.auxPrice, reverse=not long):
+            for t in sorted(stops, key=lambda t: o_aux(t.order), reverse=not long):
                 if excess <= 0:
                     break
-                take = min(excess, t.order.totalQuantity)
-                cuts.append((t, t.order.totalQuantity - take))
+                take = min(excess, o_qty(t.order))
+                cuts.append((t, o_qty(t.order) - take))
                 excess -= take
             for t, _q in cuts:
-                before.setdefault(t.order.orderId, t.order.totalQuantity)
+                before.setdefault(t.order.orderId, o_qty(t.order))
             cut_text = ", ".join(
-                f"{t.order.totalQuantity:g}@{t.order.auxPrice:.2f} -> {'cancel' if q == 0 else f'{q:g}'}"
+                f"{o_qty(t.order):g}@{o_aux(t.order):.2f} -> {'cancel' if q == 0 else f'{q:g}'}"
                 for t, q in cuts
             )
             if self.dry_run:
@@ -715,10 +747,10 @@ class _OrderBase:
         targets = await self._find_targets(trade.symbol, trade.account or "", action)
         left = held - n
         squeeze = len(targets) == 1 and len(stops) == 1 and left >= 2
-        stop_size = stops[0].order.totalQuantity
+        stop_size = o_qty(stops[0].order)
         if squeeze:
             t = targets[0]
-            tgt_text = (f", target {t.order.totalQuantity:g}@{t.order.lmtPrice:.2f} -> {left:g}"
+            tgt_text = (f", target {o_qty(t.order):g}@{o_lmt(t.order):.2f} -> {left:g}"
                         f" (stop {min(stop_size, left - 1):g} + target 1 while the sale goes in)")
         elif targets:
             tgt_text = f", target {_fmt_targets(targets)} cancelled"
@@ -726,9 +758,9 @@ class _OrderBase:
             return Outcome(True, f"{self._tag()}{tgt_text.lstrip(', ')}{', then ' if tgt_text else ''}{what}", extras)
         if squeeze:
             for t, q in ((stops[0], left - 1), (targets[0], 1)):
-                if t.order.totalQuantity <= q:
+                if o_qty(t.order) <= q:
                     continue
-                before.setdefault(t.order.orderId, t.order.totalQuantity)
+                before.setdefault(t.order.orderId, o_qty(t.order))
                 ok, err = await self._modify(t, qty=q)
                 if not ok:
                     restored = await self._uncut(done + [(t, q)], before)
@@ -815,17 +847,17 @@ class _OrderBase:
             return " -- stop or target filled during the sale, NOT raised back: CHECK THE POSITION"
         failed = []
         for t, q, name in ((stop, stop_size, "stop"), (target, left, "target")):
-            if t.order.totalQuantity < q:
+            if o_qty(t.order) < q:
                 ok, err = await self._modify(t, qty=q)
                 if not ok:
-                    failed.append(f"{name} still {t.order.totalQuantity:g}" + (f": {err}" if err else ""))
+                    failed.append(f"{name} still {o_qty(t.order):g}" + (f": {err}" if err else ""))
         return f" -- NOT raised back ({'; '.join(failed)}): CHECK ORDERS" if failed else ""
 
     @staticmethod
     def _target_cut_text(targets: list[Trade], keep: float) -> str:
-        cut = [t for t in targets if t.order.totalQuantity > keep]
+        cut = [t for t in targets if o_qty(t.order) > keep]
         return "".join(
-            f", target {t.order.totalQuantity:g}@{t.order.lmtPrice:.2f} -> {keep:g}" for t in cut
+            f", target {o_qty(t.order):g}@{o_lmt(t.order):.2f} -> {keep:g}" for t in cut
         )
 
     async def _uncut(self, done: list[tuple[Trade, float]], before: dict[int, float]) -> bool:
@@ -837,9 +869,9 @@ class _OrderBase:
         for t, q in done:
             size = before[t.order.orderId]
             if q == 0:
-                placed = await self._place_stop(t.contract, t.order, size, t.order.auxPrice)
+                placed = await self._place_stop(t.contract, t.order, size, o_aux(t.order))
                 ok &= await _wait_for(lambda p=placed: p.orderStatus.status in _WORKING)
-            elif t.order.totalQuantity != size:
+            elif o_qty(t.order) != size:
                 ok &= (await self._modify(t, qty=size))[0]
         return ok
 
@@ -851,12 +883,12 @@ class TrailExecutor(_OrderBase):
         if not stops:
             return Outcome(False, f"stop NOT moved: {why}")
         be = breakeven_price(trade)
-        before = [t.order.auxPrice for t in stops]
+        before = [o_aux(t.order) for t in stops]
         extras = {"stop_before": before[0] if len(before) == 1 else before, "breakeven": be}
         # Never loosen: a stop the trader already raised past entry stays.
         loose = [
             t for t in stops
-            if (t.order.auxPrice < be if trade.direction == "long" else t.order.auxPrice > be)
+            if (o_aux(t.order) < be if trade.direction == "long" else o_aux(t.order) > be)
         ]
         if not loose:
             return Outcome(
@@ -865,16 +897,16 @@ class TrailExecutor(_OrderBase):
                 f"({_fmt_prices(stops)}) -- not moved",
                 extras,
             )
-        moving = ", ".join(f"{t.order.auxPrice:.2f}" for t in loose)
+        moving = ", ".join(f"{o_aux(t.order):.2f}" for t in loose)
         if self.dry_run:
             return Outcome(True, f"{self._tag()}move stop {moving} -> {be:.2f}", extras)
 
         failed = []
         for t in loose:
-            current = t.order.auxPrice
+            current = o_aux(t.order)
             ok, errors = await self._modify(t, price=be)
             if not ok:
-                failed.append(f"{current:.2f} (still {t.order.auxPrice:.2f}{': ' + errors if errors else ''})")
+                failed.append(f"{current:.2f} (still {o_aux(t.order):.2f}{': ' + errors if errors else ''})")
         if not failed:
             return Outcome(True, f"stop moved {moving} -> {be:.2f}", extras)
         return Outcome(False, f"stop move to {be:.2f} NOT confirmed for {'; '.join(failed)}", extras)
@@ -957,7 +989,7 @@ class OrderDesk(_OrderBase):
         to_create = tranches[len(existing):]
         mods = sorted(
             zip(plan_existing, tranches[: len(plan_existing)], strict=True),
-            key=lambda pair: pair[1][0] - pair[0].order.totalQuantity,
+            key=lambda pair: pair[1][0] - o_qty(pair[0].order),
         )
         target = ", ".join(f"{q:g}@{p:.2f}" for q, p in tranches)
         before = _fmt_prices(existing) or "none"
@@ -971,13 +1003,13 @@ class OrderDesk(_OrderBase):
             if filled or stuck:
                 problems.append(f"cancel of {_fmt_prices(filled + stuck)} not confirmed")
         for t, (qty, price) in mods:
-            if t.order.totalQuantity == qty and abs(t.order.auxPrice - price) < 1e-9:
+            if o_qty(t.order) == qty and abs(o_aux(t.order) - price) < 1e-9:
                 continue
             ok, errors = await self._modify(t, price=price, qty=qty)
             if not ok:
                 problems.append(
                     f"modify to {qty:g}@{price:.2f} NOT confirmed"
-                    f" (still {t.order.totalQuantity:g}@{t.order.auxPrice:.2f}"
+                    f" (still {o_qty(t.order):g}@{o_aux(t.order):.2f}"
                     + (f": {errors}" if errors else "") + ")"
                 )
         template = existing[0].order if existing else Order(
@@ -989,7 +1021,7 @@ class OrderDesk(_OrderBase):
             for t in created:
                 if t.orderStatus.status not in _WORKING:
                     problems.append(
-                        f"new stop {t.order.totalQuantity:g}@{t.order.auxPrice:.2f} NOT working"
+                        f"new stop {o_qty(t.order):g}@{o_aux(t.order):.2f} NOT working"
                         f" ({'; '.join(_errors_since(t, 0)) or t.orderStatus.status})"
                     )
         if problems:
@@ -1003,11 +1035,11 @@ class OrderDesk(_OrderBase):
             return Outcome(True, f"{self._tag()}move target {before} -> {price:.2f}", extras)
         failed = []
         for t in targets:
-            if abs(t.order.lmtPrice - price) < 1e-9:
+            if abs(o_lmt(t.order) - price) < 1e-9:
                 continue
             ok, errors = await self._modify(t, lmt=price)
             if not ok:
-                failed.append(f"still {t.order.lmtPrice:.2f}" + (f": {errors}" if errors else ""))
+                failed.append(f"still {o_lmt(t.order):.2f}" + (f": {errors}" if errors else ""))
         if failed:
             return Outcome(False, f"target move {before} -> {price:.2f} NOT confirmed ({'; '.join(failed)})", extras)
         return Outcome(True, f"target {before} -> {price:.2f}", extras)
@@ -1030,8 +1062,8 @@ class OrderDesk(_OrderBase):
         self, symbol: str, contract: Contract, stops: list[Trade], order: Order
     ) -> Outcome:
         extras = {
-            "qty": order.totalQuantity,
-            "stops_cancelled": [t.order.auxPrice for t in stops],
+            "qty": o_qty(order),
+            "stops_cancelled": [o_aux(t.order) for t in stops],
             "order": describe_order(order),
         }
         return await self._flatten(symbol, stops, contract, order, extras)

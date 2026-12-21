@@ -19,10 +19,11 @@ from collections.abc import Iterator
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
-from ib_async import IB, Stock
+from ib_async import IB, Contract, Stock
 
 from astor.core.scanner import Scanner
 from astor.core.types import BarEvent, DailyLevels, VolumeCurve
+from astor.drivers.ibnum import float_bars
 
 logger = logging.getLogger(__name__)
 
@@ -263,7 +264,8 @@ class ReplayDriver:
     async def qualify(self, symbols: list[str]) -> dict[str, object]:
         raw = [Stock(s, "SMART", "USD") for s in symbols]
         qualified = await self.ib.qualifyContractsAsync(*raw)
-        good = {c.symbol: c for c in qualified if c and getattr(c, "conId", 0) > 0}
+        # 3.x: None where qualifying failed, a list where it was ambiguous
+        good = {c.symbol: c for c in qualified if isinstance(c, Contract) and (c.conId or 0) > 0}
         missing = sorted(set(symbols) - set(good))
         if missing:
             logger.warning("Could not qualify: %s", ", ".join(missing))
@@ -281,7 +283,7 @@ class ReplayDriver:
             )
             if self.request_pace_seconds:
                 await asyncio.sleep(self.request_pace_seconds)
-            return result
+            return float_bars(result)
 
     async def fetch_levels(
         self, symbols: list[str], adr_sessions: int = ADR_SESSIONS
