@@ -1690,7 +1690,7 @@ class LiveDriver:
         self.etfs[symbol] = etf
         return f"{symbol} -> {etf}" + (f" (was {was})" if was and was != etf else "") + f", saved in {self.universe_path}"
 
-    async def _snapshot(self, scanner: Scanner, symbol: str) -> tm.Snapshot | None:
+    async def _tm_snapshot(self, scanner: Scanner, symbol: str) -> tm.Snapshot | None:
         """What `symbol` is judged from: the scanner's own data when it's on
         the watchlist, else fetched -- its daily closes (cached nightly by
         warm-cache) and today's 1-min bars so far -- and kept a minute."""
@@ -1739,7 +1739,7 @@ class LiveDriver:
         )
 
     async def checklist(self, scanner: Scanner, symbol: str, direction: str) -> tm.Checklist | str:
-        snap = await self._snapshot(scanner, symbol)
+        snap = await self._tm_snapshot(scanner, symbol)
         if snap is None or snap.price is None:
             return f"IBKR has no price for {symbol} -- no checklist."
         etf = self.etfs.get(symbol)
@@ -1747,7 +1747,7 @@ class LiveDriver:
             return tm.build(direction, snap, etf_problem=f"no ETF for {symbol} -- 'etf {symbol} ETF' to set one")
         if etf == symbol:
             return tm.build(direction, snap)
-        etf_snap = await self._snapshot(scanner, etf)
+        etf_snap = await self._tm_snapshot(scanner, etf)
         if etf_snap is None or etf_snap.price is None:
             return tm.build(direction, snap, etf, etf_problem=f"no data for {etf} -- judged {symbol} alone")
         return tm.build(direction, snap, etf, etf_snap)

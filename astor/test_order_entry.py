@@ -850,6 +850,27 @@ def test_overnight_is_20_to_4() -> None:
     check("20:00 to 4:00, the break included", [is_overnight(t) for t in at],
           [False, True, True, True, False, False])
 
+
+def test_no_method_defined_twice() -> None:
+    """A second def of a name in a class silently replaces the first, and
+    ruff doesn't flag it: the checklist's LiveDriver._snapshot(scanner,
+    symbol) replaced the quote's _snapshot(contract), and every buy/sell
+    in RTH crashed (KRMN, 2026-12-21)."""
+    import ast
+    from pathlib import Path
+
+    for path in sorted(Path(__file__).parent.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            names = [
+                f.name for f in node.body
+                if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and not f.decorator_list
+            ]
+            dups = sorted({n for n in names if names.count(n) > 1})
+            check(f"{path.name} {node.name}", dups, [])
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 
