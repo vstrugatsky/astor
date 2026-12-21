@@ -277,6 +277,34 @@ def test_driver_adds_the_sessions_sleep() -> None:
     check("4.5/9", c.score, "4.5/9")
 
 
+def test_console_shows_the_warnings_under_the_checklist() -> None:
+    import contextlib
+    import io
+
+    from astor.cli import _show_checklist
+
+    snap = tm.Snapshot("NVDA", 110.0, session_open=105.0, avwap=108.0, closes=FLAT)
+
+    async def checklist(scanner, symbol, direction):
+        return tm.build(direction, snap)
+
+    async def warns(scanner, store, symbol, direction):
+        return ["✗ long is negative today: −0.90R -- KRMN −1.00R"]
+
+    async def broken(*a):
+        raise RuntimeError("no IBKR")
+
+    for label, d, want in (
+        ("both", NS(checklist=checklist, day_warnings=warns), (True, 1, "negative today")),
+        ("warnings fail: the checklist still", NS(checklist=checklist, day_warnings=broken), (True, 0, "warnings unavailable")),
+        ("checklist fails: the warnings still", NS(checklist=broken, day_warnings=warns), (False, 1, "negative today")),
+    ):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            checked, warnings = asyncio.run(_show_checklist(d, None, None, "NVDA", "long"))
+        check(label, (checked is not None, len(warnings), want[2] in out.getvalue()), (want[0], want[1], True))
+
+
 def test_driver_without_an_etf_judges_alone() -> None:
     c = asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long"))
     check("4/4", (c.passed, c.judged), (4, 4))

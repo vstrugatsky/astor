@@ -48,8 +48,11 @@ def _alias(account: str) -> str:
 
 
 async def todays_trades(
-    ib: IB, store: TriggerStore, session: date, cache_dir: Path = Path("data/bars")
+    ib: IB, store: TriggerStore, session: date, cache_dir: Path = Path("data/bars"),
+    quick: bool = False,
 ) -> list[Trade]:
+    """`quick`, for the warnings before an entry: no waiting on
+    commissions, no bars fetched for RVOL -- neither is needed for R."""
     # The times come from this request's own answer, which IBKR sends as
     # '20261020 09:40:05 US/Eastern'. Not from ib.fills(): in a live
     # session that keeps each fill as it first arrived, pushed in a UTC
@@ -58,7 +61,7 @@ async def todays_trades(
     answered = await ib.reqExecutionsAsync(ExecutionFilter())
     # Commissions, though, land only on ib.fills(), a few seconds behind.
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + COMMISSION_WAIT
+    deadline = loop.time() + (0 if quick else COMMISSION_WAIT)
     while loop.time() < deadline:
         if all(f.commissionReport.currency for f in ib.fills()):
             break
@@ -88,7 +91,8 @@ async def todays_trades(
         {(p.contract.symbol, p.account): num(p.avgCost) for p in positions if num0(p.position)},
     )
     attach_working(trades, await ib.reqAllOpenOrdersAsync())
-    await _attach_rvol(ib, session, trades, cache_dir)
+    if not quick:
+        await _attach_rvol(ib, session, trades, cache_dir)
     return trades
 
 

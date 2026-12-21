@@ -49,7 +49,13 @@ from pathlib import Path
 
 from ib_async import IB
 
-from astor.core.checklist import correl_lines, correlations, read_etfs, valid_symbol
+from astor.core.checklist import (
+    Checklist,
+    correl_lines,
+    correlations,
+    read_etfs,
+    valid_symbol,
+)
 from astor.core.checklist import lines as checklist_lines
 from astor.core.exit_plan import parse_trade_command
 from astor.core.indicators import SessionIndicators, compute_interval_rvol, compute_rvol
@@ -1280,7 +1286,7 @@ _CONSOLE_COMMANDS = (
     "'alert SYM > P|avwap|ma50|pdh|pdc', 'alert SYM < ...|pdl', 'alert SYM g2r|r2g' (= < pdc, > pdc), 'alert SYM l|s' (a bias: "
     "avwap, pdc, pdh, pdl and reversal alerts its way), 'alert AAPL s, < 345' (on a 1-min close crossing; "
     "re-arms; this session only), 'alerts', 'unalert SYM [> P ...]', "
-    "'check SYM l|s' (the entry checklist, also shown before buy/sell), 'etf SYM ETF' (the checklist's ETF), "
+    "'check SYM l|s' (the entry checklist and the day's warnings, also shown before buy/sell), 'etf SYM ETF' (the checklist's ETF), "
     "'sleep [N]' (last night's score, 4 to 10, for the checklist; saved in tickers.txt), "
     "'correl SYM ETF1,ETF2' (daily-return correlation over the last 200 days, to pick it), "
     "'list', 'quit'.\n"
@@ -1377,21 +1383,39 @@ async def cmd_correl(args: argparse.Namespace) -> int:
     return 0
 
 
-async def _show_checklist(driver: LiveDriver, scanner: Scanner, symbol: str, direction: str):
-    """Print the checklist; it, or None when there's none to show. Never
-    in the way of an entry: a failure to build it is a line, not a stop."""
+# The day's warnings must not hold up an entry: past this, none shown.
+DAY_WARNINGS_TIMEOUT = 5.0
+
+
+async def _show_checklist(
+    driver: LiveDriver, scanner: Scanner, store: TriggerStore, symbol: str, direction: str,
+) -> tuple[Checklist | None, list[str]]:
+    """Print the checklist and, under it, the day's warnings. (The
+    checklist or None when there's none to show, the warnings.) Never in
+    the way of an entry: a failure to build either is a line, not a stop."""
+    checked = None
     try:
-        checked = await driver.checklist(scanner, symbol, direction)
+        got = await driver.checklist(scanner, symbol, direction)
+        if isinstance(got, str):
+            print(f"  {got}")
+        else:
+            checked = got
+            for line in checklist_lines(got):
+                print(f"  {line}")
     except Exception as e:
         logger.exception("checklist for %s failed", symbol)
         print(f"  checklist unavailable: {e}")
-        return None
-    if isinstance(checked, str):
-        print(f"  {checked}")
-        return None
-    for line in checklist_lines(checked):
+    warnings: list[str] = []
+    try:
+        warnings = await asyncio.wait_for(
+            driver.day_warnings(scanner, store, symbol, direction), DAY_WARNINGS_TIMEOUT
+        )
+    except Exception as e:
+        logger.exception("day warnings for %s failed", symbol)
+        print(f"  the day's warnings unavailable: {e!r}")
+    for line in warnings:
         print(f"  {line}")
-    return checked
+    return checked, warnings
 
 
 async def _confirm(loop) -> bool:
@@ -1453,10 +1477,10 @@ async def _live_console(
                     print(f"  {ticket}")
                     continue
                 print(f"  {ticket.summary}")
-                checked = await _show_checklist(driver, scanner, req.symbol, req.direction)
+                checked, warnings = await _show_checklist(driver, scanner, store, req.symbol, req.direction)
                 sent = await _confirm(loop)
                 if checked is not None:
-                    driver.record_checklist(store, run_id, checked, cmd, sent)
+                    driver.record_checklist(store, run_id, checked, cmd, sent, warnings)
                 if not sent:
                     print("  not sent")
                     continue
@@ -1568,9 +1592,9 @@ async def _live_console(
             if side is None or not valid_symbol(words[0]):
                 print("  Usage: check SYM l|s  (e.g. 'check NVDA l')")
                 continue
-            checked = await _show_checklist(driver, scanner, words[0].upper(), side)
+            checked, warnings = await _show_checklist(driver, scanner, store, words[0].upper(), side)
             if checked is not None:
-                driver.record_checklist(store, run_id, checked, "check", None)
+                driver.record_checklist(store, run_id, checked, "check", None, warnings)
         elif cmd == "correl":
             parsed = _correl_args(rest)
             if parsed is None:

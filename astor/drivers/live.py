@@ -16,6 +16,7 @@ import asyncio
 import dataclasses
 import logging
 import math
+import re
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -33,6 +34,7 @@ from ib_async import (
 )
 
 from astor.core import checklist as tm
+from astor.core import day_warnings as dw
 from astor.core.commissions import shares_for_risk, trade_risk
 from astor.core.exit_plan import ExitPlan, allocate
 from astor.core.indicators import SessionIndicators, compute_rvol
@@ -72,6 +74,7 @@ from astor.core.tracking import (
     TrailTracker,
     giveback_limit,
 )
+from astor.core.trade_log import trading_day
 from astor.core.types import (
     BarEvent,
     CapitulationAlert,
@@ -104,6 +107,7 @@ from astor.drivers.replay import (
     to_et,
 )
 from astor.drivers.shortable import ShortableList
+from astor.drivers.trades_report import todays_trades
 
 logger = logging.getLogger(__name__)
 
@@ -1798,15 +1802,31 @@ class LiveDriver:
             return tm.build(direction, snap, etf, etf_problem=f"no data for {etf} -- judged {symbol} alone", sleep=self.sleep)
         return tm.build(direction, snap, etf, etf_snap, sleep=self.sleep)
 
+    async def day_warnings(self, scanner: Scanner, store: TriggerStore, symbol: str, direction: str) -> list[str]:
+        """Trader's Mate part two (astor.core.day_warnings): the day's
+        trades in `direction`, and in `symbol`, if they're losing."""
+        now = datetime.now(ET)
+        day = trading_day(now)
+        trades = await todays_trades(self.ib, store, day, quick=True)
+        prices: dict[str, float | None] = {}
+        for t in trades:
+            if t.direction == direction and t.is_open and t.symbol not in prices:
+                snap = await self._tm_snapshot(scanner, t.symbol)
+                prices[t.symbol] = snap.price if snap is not None else None
+        rs, skipped = dw.day_rs(trades, day, prices)
+        return dw.warnings(rs, skipped, symbol, direction, now)
+
     def record_checklist(
         self, store: TriggerStore, run_id: str, c: tm.Checklist, source: str, sent: bool | None,
+        warnings: list[str] | None = None,
     ) -> None:
         """Kept for later: did the trades entered on low scores do worse?
         `sent` is whether the entry went (None for a plain `check`)."""
         now = datetime.now(ET)
         store.record_alert(
             run_id, "checklist", c.symbol, c.direction, now, c.price or 0.0, now,
-            tm.record(c) | {"source": source, "sent": sent},
+            tm.record(c) | {"source": source, "sent": sent,
+                            "warnings": [re.sub(r"\x1b\[[0-9;]*m", "", w) for w in warnings or []]},
         )
         store.commit()
 

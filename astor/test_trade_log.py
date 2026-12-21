@@ -319,6 +319,78 @@ def test_sheet_rows() -> None:
     check("yours blank, fx 1", (cells[0][col["E"]], cells[0][col["Z"]], cells[0][col["AB"]]), ("", "", "1"))
 
 
+def _plain(lines):
+    import re
+
+    return [re.sub(r"\x1b\[[0-9;]*m", "", x) for x in lines]
+
+
+def _day_trades():
+    """10:00 KRMN long, stopped at -1R; 10:20 XE long, half out at +1R,
+    half still held; 10:40 ANT short, out at +2R; 10:50 BE long, no stop
+    astor knows of; and a carried CSIQ long from an earlier day."""
+    from astor.core.trade_log import Lot, Trade
+
+    trades = round_trips([
+        Fill(at(30), "KRMN", REG, 100, 41.0), Fill(at(40), "KRMN", REG, -100, 40.0),
+        Fill(at(50), "XE", REG, 200, 10.0), Fill(at(60), "XE", REG, -100, 10.5),
+        Fill(at(70), "ANT", REG, -100, 20.0), Fill(at(75), "ANT", REG, 100, 19.0),
+        Fill(at(80), "BE", REG, 50, 50.0),
+    ])
+    attach_stops(trades, [
+        {"time": at(29), "symbol": "KRMN", "account": REG, "stop": 40.0, "source": "enter"},
+        {"time": at(49), "symbol": "XE", "account": REG, "stop": 9.5, "source": "enter"},
+        {"time": at(69), "symbol": "ANT", "account": REG, "stop": 20.5, "source": "enter"},
+    ])
+    carried = Trade("CSIQ", REG, "long", carried=100)
+    carried.lots = [Lot(at(-3 * 1440), 100, 9.0, remaining=100, stop=8.0)]
+    return trades + [carried]
+
+
+def test_day_rs_counts_exits_and_whats_held() -> None:
+    from astor.core.day_warnings import day_rs
+
+    rs, skipped = day_rs(_day_trades(), OPEN.date(), {"XE": 9.6, "BE": 49.0, "CSIQ": 5.0})
+    check("each of today's entries in R", [(x.symbol, round(x.r, 2), x.open) for x in rs],
+          [("KRMN", -1.0, False), ("XE", 0.1, True), ("ANT", 2.0, False)])
+    check("no stop: left out, said", skipped, ["BE long at 10:50: no stop known, not counted"])
+    rs, skipped = day_rs(_day_trades(), OPEN.date(), {"XE": 9.0})
+    check("XE now under its stop: half out at +1R, half -2R", round(rs[1].r, 2), -0.5)
+    check("no price for what's held: said", day_rs(_day_trades(), OPEN.date(), {})[1][0],
+          "XE long at 10:20: no price now, not counted")
+
+
+def test_day_rs_falls_back_to_the_working_stop() -> None:
+    from astor.core.day_warnings import day_rs
+
+    trades = _day_trades()
+    be = next(t for t in trades if t.symbol == "BE")
+    be.stops_now = [48.0, 49.0]  # split: the farther is what's at risk
+    rs, skipped = day_rs(trades, OPEN.date(), {"XE": 9.6, "BE": 51.0})
+    check("BE: +1 on 2 of risk", [round(x.r, 2) for x in rs if x.symbol == "BE"], [0.5])
+    check("nothing left out", skipped, [])
+
+
+def test_day_warnings() -> None:
+    from astor.core.day_warnings import day_rs, warnings
+
+    rs, skipped = day_rs(_day_trades(), OPEN.date(), {"XE": 9.6, "BE": 49.0})
+    morning = at(120)
+    check("long: -0.90R; KRMN lost", _plain(warnings(rs, skipped, "KRMN", "long", morning)), [
+        "✗ long is negative today: −0.90R -- KRMN −1.00R, XE +0.10R open",
+        "✗ KRMN already lost long today: −1.00R from 10:00",
+        "- BE long at 10:50: no stop known, not counted",
+    ])
+    check("another long: the direction only", len(warnings(rs, skipped, "NVDA", "long", morning)), 2)
+    check("short: up today, nothing", warnings(rs, skipped, "ANT", "short", morning), [])
+    afternoon = OPEN.replace(hour=15, minute=0)
+    check("from 12:00 PT: the ticker's only", _plain(warnings(rs, skipped, "KRMN", "long", afternoon))[:1],
+          ["✗ KRMN already lost long today: −1.00R from 10:00"])
+    rs, skipped = day_rs(_day_trades(), OPEN.date(), {"XE": 9.0, "BE": 49.0})
+    check("adding to a loser that's still open", _plain(warnings(rs, [], "XE", "long", morning))[1],
+          "✗ XE already lost long today: −0.50R open from 10:20")
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 
