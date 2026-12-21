@@ -61,6 +61,7 @@ from astor.core.price_alerts import (
     side,
 )
 from astor.core.scanner import Scanner
+from astor.core.session_file import parse_sleep, set_sleep
 from astor.core.setups import pace_label
 from astor.core.store import TriggerStore
 from astor.core.tracking import (
@@ -901,6 +902,7 @@ class LiveDriver:
         self.universe_path: Path = Path("universe.txt")
         # Last night's sleep score, from tickers.txt: one more checklist item
         self.sleep: float | None = None
+        self.tickers_path: Path | None = None  # where `sleep N` saves it
         self.etfs: dict[str, str] = {}
         self._snapshots: dict[str, tuple[float, tm.Snapshot]] = {}
         self._background: set[asyncio.Task] = set()
@@ -1679,6 +1681,28 @@ class LiveDriver:
         was = self.etfs.get(symbol)
         self.etfs[symbol] = etf
         return f"{symbol} -> {etf}" + (f" (was {was})" if was and was != etf else "") + f", saved in {self.universe_path}"
+
+    def set_sleep(self, rest: str) -> str:
+        """`sleep` shows the score; `sleep 7.5` sets it for the checklist
+        and saves it in tickers.txt, so a restart has it too."""
+        if not rest.strip():
+            if self.sleep is None:
+                return "No sleep score -- 'sleep N' (4 to 10) to set one."
+            return f"Sleep {self.sleep:g}: the checklist's ninth item."
+        try:
+            sleep = parse_sleep(rest)
+        except CommandError as e:
+            return str(e)
+        was, self.sleep = self.sleep, sleep
+        out = f"Sleep {sleep:g}" + (f" (was {was:g})" if was is not None and was != sleep else "")
+        if self.tickers_path is None:
+            return out + " -- this session only: no --tickers-file to save it in"
+        try:
+            text = self.tickers_path.read_text(encoding="utf-8") if self.tickers_path.exists() else ""
+            self.tickers_path.write_text(set_sleep(text, sleep), encoding="utf-8")
+        except OSError as e:
+            return out + f" -- this session only: couldn't save it ({e})"
+        return out + f", saved in {self.tickers_path}"
 
     async def _tm_snapshot(self, scanner: Scanner, symbol: str) -> tm.Snapshot | None:
         """What `symbol` is judged from: the scanner's own data when it's on

@@ -204,6 +204,30 @@ def test_tickers_file_problems() -> None:
     check("a bad line skipped, the rest read", (f.watch, len(e)), (["XE", "ANT"], 1))
 
 
+def test_sleep_command() -> None:
+    import tempfile
+    from pathlib import Path
+
+    from astor.core.session_file import parse_tickers_file, set_sleep
+
+    check("rewritten in place, comment kept", set_sleep("watch XE\nsleep 6  # rough\n", 7.5),
+          "watch XE\nsleep 7.5  # rough\n")
+    check("added first", set_sleep("# sleep 7.5 <- fill in\nwatch XE\n", 8).splitlines()[0], "sleep 8")
+
+    d = _driver({})
+    check("none yet", d.set_sleep(""), "No sleep score -- 'sleep N' (4 to 10) to set one.")
+    d.tickers_path = None
+    check("no file: this session only", d.set_sleep("6.5").endswith("this session only: no --tickers-file to save it in"), True)
+    check("refused", (d.set_sleep("11"), d.sleep), ("sleep 11 isn't from 4 to 10", 6.5))
+    with tempfile.TemporaryDirectory() as tmp:
+        d.tickers_path = Path(tmp, "tickers.txt")
+        d.tickers_path.write_text("watch XE\nlong ONDS\n")
+        check("set and saved", d.set_sleep("7"), f"Sleep 7 (was 6.5), saved in {d.tickers_path}")
+        f, errors = parse_tickers_file(d.tickers_path.read_text())
+        check("the file reads back", (f.sleep, f.watch, errors), (7.0, ["XE"], []))
+    check("shown", d.set_sleep(" "), "Sleep 7: the checklist's ninth item.")
+
+
 def test_replay_reads_both_formats() -> None:
     import tempfile
     from pathlib import Path

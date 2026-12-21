@@ -1188,6 +1188,7 @@ async def cmd_live(args: argparse.Namespace) -> int:
         driver = LiveDriver(ib, Path(args.cache_dir), args.bar_size, args.dry_run_trail)
         driver.max_loss = args.max_loss
         driver.sleep = session_file.sleep
+        driver.tickers_path = Path(args.tickers_file) if args.tickers_file else None
         # One set of biases: the alerts', and AVT's for its waived floors
         scanner.biases = driver.price_alerts.biases
         driver.start_background()
@@ -1274,6 +1275,7 @@ _CONSOLE_COMMANDS = (
     "avwap, r2g/g2r and reversal alerts its way), 'alert AAPL s, < 345' (on a 1-min close crossing; "
     "re-arms; this session only), 'alerts', 'unalert SYM [> P ...]', "
     "'check SYM l|s' (the entry checklist, also shown before buy/sell), 'etf SYM ETF' (the checklist's ETF), "
+    "'sleep [N]' (last night's score, 4 to 10, for the checklist; saved in tickers.txt), "
     "'correl SYM ETF1,ETF2' (daily-return correlation over the last 200 days, to pick it), "
     "'list', 'quit'.\n"
     "Orders ([ACCOUNT] = ira/reg/ID): "
@@ -1576,6 +1578,8 @@ async def _live_console(
                 out = [f"correl failed: {e}"]
             for line in out:
                 print(f"  {line}")
+        elif cmd == "sleep":
+            print(f"  {driver.set_sleep(rest)}")
         elif cmd == "etf":
             words = rest.split()
             if len(words) != 2:
