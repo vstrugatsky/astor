@@ -940,8 +940,8 @@ class LiveDriver:
             watch.seed(now, levels, ind)
             was = f" (was {replaced.label()})" if replaced is not None else ""
             adr = f" -- ADR {levels.adr:.2f}" if levels is not None and levels.adr else " -- no ADR yet, so no signals"
-            return f"bias set: {_bold(sym)} {spec.label()}{was}{adr}: avwap, {'r2g' if spec.op == '>' else 'g2r'}, reversal"
-        if now is None and spec.kind in ("price", "ma") and levels is not None:
+            return f"bias set: {_bold(sym)} {spec.label()}{was}{adr}: avwap, {'r2g' if spec.op == '>' else 'g2r'}, pdh, pdl, reversal"
+        if now is None and spec.kind in ("price", "ma", "pdh", "pdl") and levels is not None:
             now = levels.prev_close or None
         ref = reference(spec, now, levels, ind) if now is not None else None
         start = side(spec, now, ref, band(levels)) if now is not None else None

@@ -4,6 +4,7 @@ with no IBKR in it, so every rule here is testable on hand-built input.
     alert SYM > PRICE | < PRICE     a 1-min close past a price
     alert SYM > avwap | < avwap     ... past today's AVWAP
     alert SYM > ma50 | < ma20       ... past an N-day moving average, ma2 to ma200 (50ma too)
+    alert SYM > pdh | < pdl         ... past the prior day's high or low (either way: > pdl too)
     alert SYM g2r | r2g             green to red / red to green on the day
     alert SYM s | l                 a bias, short or long: see below
     alert SYM s, < 345, < ma50      several at once, ', ' between
@@ -32,6 +33,9 @@ long (a short mirrors it):
               2026-12-09 when any close below re-armed it).
     r2g       a close more than 0.05 ADR above the prior close; re-arms on
               a close more than 0.05 ADR below it.
+    pdh, pdl  the same across the prior day's high and its low: a long's
+              breakout over PDH and its reclaim of PDL, a short's
+              breakdown under PDL and its loss of PDH (2026-12-21).
     reversal  a drop of 0.5 ADR -- or 2.5% if still 0.4 ADR -- highest
               high to lowest low after it, then a close 0.2 ADR off that
               low on a later bar. The next needs a
@@ -65,13 +69,14 @@ from astor.core.types import BarEvent, DailyLevels
 MA_MAX = 200
 
 ALERT_USAGE = (
-    "alert SYM > PRICE|avwap|maN, alert SYM < PRICE|avwap|maN (ma2 to ma200), alert SYM g2r|r2g,"
+    "alert SYM > PRICE|avwap|maN|pdh|pdl, alert SYM < ... (ma2 to ma200), alert SYM g2r|r2g,"
     " alert SYM l|s (a long or short bias), several with ', '"
     "  e.g. 'alert NVDA > 150', 'alert QCOM < avwap', 'alert AAPL s, < 345'"
 )
 # The bias signals, in ADR(14) dollars
 BIAS_AVWAP_ADR = 0.05   # past AVWAP: AVT's recovery_adr
 BIAS_DAY_ADR = 0.05     # past the prior close, as BIAS_AVWAP_ADR
+BIAS_PD_ADR = 0.05      # past the prior day's high or low, the same
 REVERSAL_LEG_ADR = 0.5  # the move against the bias (0.4 until 2026-12-14)
 REVERSAL_LEG_PCT = 2.5  # or this percent of where it started,
 REVERSAL_LEG_PCT_ADR = 0.4  # if still this many ADR
@@ -111,7 +116,7 @@ def thin(indicators: SessionIndicators | None) -> bool:
 @dataclass(frozen=True)
 class AlertSpec:
     symbol: str
-    # 'price' | 'avwap' | 'ma' | 'g2r' | 'r2g' | 'bias'
+    # 'price' | 'avwap' | 'ma' | 'pdh' | 'pdl' | 'g2r' | 'r2g' | 'bias'
     kind: str
     # '>' or '<'; g2r is '<' the prior close, r2g '>' it; a long bias '>'
     op: str
@@ -125,7 +130,7 @@ class AlertSpec:
             return "long bias" if self.op == ">" else "short bias"
         what = (
             f"{self.price:.2f}" if self.kind == "price"
-            else "avwap" if self.kind == "avwap" else f"ma{self.ma}"
+            else f"ma{self.ma}" if self.kind == "ma" else self.kind
         )
         return f"{self.op} {what}"
 
@@ -145,8 +150,8 @@ def parse_alert(rest: str) -> AlertSpec:
     if len(tokens) != 3 or tokens[1] not in (">", "<"):
         raise CommandError(ALERT_USAGE)
     op, what = tokens[1], tokens[2].lower()
-    if what == "avwap":
-        return AlertSpec(symbol, "avwap", op)
+    if what in ("avwap", "pdh", "pdl"):
+        return AlertSpec(symbol, what, op)
     if what.startswith("ma") or what.endswith("ma"):
         try:
             n = int(what[2:] if what.startswith("ma") else what[:-2])
@@ -158,7 +163,7 @@ def parse_alert(rest: str) -> AlertSpec:
     try:
         price = float(what)
     except ValueError:
-        raise CommandError(f"'{tokens[2]}' isn't a price, avwap or maN; {ALERT_USAGE}") from None
+        raise CommandError(f"'{tokens[2]}' isn't a price, avwap, maN, pdh or pdl; {ALERT_USAGE}") from None
     if price <= 0:
         raise CommandError("the price must be above 0")
     return AlertSpec(symbol, "price", op, price=round_to_tick(price))
@@ -189,6 +194,8 @@ def reference(
         if len(prior) < spec.ma - 1:
             return None
         return (sum(prior) + price) / spec.ma
+    if spec.kind in ("pdh", "pdl"):
+        return (levels.pdh if spec.kind == "pdh" else levels.pdl) or None
     return levels.prev_close or None
 
 
@@ -286,9 +293,13 @@ class PriceAlertBook:
         return fired
 
 
+def _pd_levels(levels: DailyLevels) -> list[tuple[str, float]]:
+    return [(n, v) for n, v in (("pdh", levels.pdh), ("pdl", levels.pdl)) if v]
+
+
 @dataclass
 class BiasWatch:
-    """A bias on one symbol and the state of its three signals."""
+    """A bias on one symbol and the state of its signals."""
 
     spec: AlertSpec
     # Armed: the price was last past the band on the far side -- 0.05 ADR
@@ -296,6 +307,8 @@ class BiasWatch:
     # crossing counts.
     avwap_armed: bool = False
     day_armed: bool = False
+    # The same for the prior day's high and low, by name
+    pd_armed: dict[str, bool] = field(default_factory=lambda: {"pdh": False, "pdl": False})
     # The reversal's leg: the extreme the move against the bias started
     # from (the high, for a long) and the furthest it has got since.
     start: float | None = None
@@ -314,6 +327,14 @@ class BiasWatch:
         """How far `a` is past `b` the bias's way."""
         return a - b if self.long else b - a
 
+    def _pd_words(self, name: str, level: float) -> str:
+        # The level the bias's way is a break; the other, a reclaim or a loss
+        words = {
+            (True, "pdh"): "broke out over PDH", (True, "pdl"): "reclaimed PDL",
+            (False, "pdl"): "broke down under PDL", (False, "pdh"): "lost PDH",
+        }[(self.long, name)]
+        return f"{words} {level:.2f}"
+
     def seed(self, close: float | None, levels: DailyLevels | None,
              ind: SessionIndicators | None) -> None:
         """Where things stand when the bias is set: which crossings are
@@ -325,6 +346,9 @@ class BiasWatch:
             self.avwap_armed = self._past(close, avwap) < -BIAS_AVWAP_ADR * adr
         if close is not None and levels is not None and levels.prev_close:
             self.day_armed = self._past(close, levels.prev_close) < -BIAS_DAY_ADR * adr
+        if close is not None and levels is not None:
+            for name, level in _pd_levels(levels):
+                self.pd_armed[name] = self._past(close, level) < -BIAS_PD_ADR * adr
         if ind is None or ind.session_high is None or ind.session_low is None:
             return
         hi, lo = (ind.session_high, ind.session_low)
@@ -363,6 +387,13 @@ class BiasWatch:
                 self.day_armed = False
                 out.append(("r2g" if self.long else "g2r",
                             f"{'red to green' if self.long else 'green to red'} past {pc:.2f}"))
+
+        for name, level in _pd_levels(levels):
+            if self._past(close, level) < -BIAS_PD_ADR * adr:
+                self.pd_armed[name] = True
+            elif self.pd_armed[name] and self._past(close, level) > BIAS_PD_ADR * adr and not quiet:
+                self.pd_armed[name] = False
+                out.append((name, self._pd_words(name, level)))
 
         # The reversal: a long's leg starts at a high, runs to a low.
         start_px, far_px = (bar.high, bar.low) if self.long else (bar.low, bar.high)

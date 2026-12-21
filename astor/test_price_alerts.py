@@ -269,6 +269,44 @@ def test_bias_red_to_green_past_a_twentieth_of_adr() -> None:
     check("short: g2r", got, [[], [], ["g2r"]])
 
 
+def test_pdh_pdl_alerts() -> None:
+    """PDH 101, PDL 99, ADR 3.00: a close crossing either, with the usual
+    0.15 band to arm."""
+    from astor.core.price_alerts import PriceAlertBook, reference
+
+    check("parsed", [parse_alert("xyz > PDH"), parse_alert("XYZ < pdl"), parse_alert("XYZ > pdl")],
+          [AlertSpec("XYZ", "pdh", ">"), AlertSpec("XYZ", "pdl", "<"), AlertSpec("XYZ", "pdl", ">")])
+    check("labels", [parse_alert("XYZ > pdh").label(), parse_alert("XYZ < pdl").label()], ["> pdh", "< pdl"])
+    check("levels", [reference(parse_alert(f"XYZ > {k}"), 100.0, _levels(), None) for k in ("pdh", "pdl")],
+          [101.0, 99.0])
+    book = PriceAlertBook()
+    book.add(parse_alert("XYZ > pdh"), False)
+    book.add(parse_alert("XYZ < pdl"), False)
+    fired = [[(a.spec.label(), ref) for a, ref in book.on_close("XYZ", c, _levels(), _Ind(None))]
+             for c in (100.5, 101.1, 100.9, 98.9)]
+    check("over PDH, then under PDL", fired, [[], [("> pdh", 101.0)], [], [("< pdl", 99.0)]])
+
+
+def test_bias_pdh_and_pdl() -> None:
+    """A long: a breakout over PDH (101) and a reclaim of PDL (99); a
+    short mirrors it. Each 0.15 past, re-armed 0.15 the other side."""
+    from astor.core.price_alerts import BiasWatch
+
+    w = BiasWatch(parse_alert("XYZ l"))
+    closes = [98.7, 99.1, 99.2, 100.5, 101.1, 101.2, 100.8, 101.2]
+    got = [[n for n in g if n in ("pdh", "pdl")] for g in _run(w, _bars(*[(c, c, c) for c in closes]))]
+    check("long: reclaim, then breakout, again after 0.15 back", got,
+          [[], [], ["pdl"], [], [], ["pdh"], [], ["pdh"]])
+    out = w.on_bar(_bars((98.7, 98.7, 98.7))[0], _levels(), None) + w.on_bar(_bars((99.2, 99.2, 99.2))[0], _levels(), None)
+    check("long's words", [t for n, t in out if n == "pdl"], ["reclaimed PDL 99.00"])
+    w = BiasWatch(parse_alert("XYZ s"))
+    got = [[n for n in g if n in ("pdh", "pdl")] for g in _run(w, _bars(*[(c, c, c) for c in (101.3, 100.8, 99.5, 98.8)]))]
+    check("short: lost PDH, then broke down", got, [[], ["pdh"], [], ["pdl"]])
+    w = BiasWatch(parse_alert("XYZ l"))
+    w.seed(100.0, _levels(), None)
+    check("seeded: under PDH armed, over PDL not", (w.pd_armed["pdh"], w.pd_armed["pdl"]), (True, False))
+
+
 def test_bias_reversal() -> None:
     """ADR 3.00: a 1.20 drop from the high, then 0.60 back up."""
     from astor.core.price_alerts import BiasWatch
@@ -350,7 +388,7 @@ def test_bias_through_the_driver() -> None:
         return re.sub(r"\x1b\[[0-9;]*m", "", t)
 
     out = plain(d.add_price_alert(scanner, parse_alert("XYZ s")))
-    check("set", out, "bias set: XYZ short bias -- ADR 3.00: avwap, g2r, reversal")
+    check("set", out, "bias set: XYZ short bias -- ADR 3.00: avwap, g2r, pdh, pdl, reversal")
     out = plain(d.add_price_alert(scanner, parse_alert("XYZ l")))
     check("flipped", out.startswith("bias set: XYZ long bias (was short bias)"), True)
     recorded, shown = [], []
