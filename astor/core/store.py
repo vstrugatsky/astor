@@ -67,6 +67,25 @@ CREATE TABLE IF NOT EXISTS alerts (
 
 CREATE INDEX IF NOT EXISTS idx_alerts_run ON alerts(run_id);
 CREATE INDEX IF NOT EXISTS idx_alerts_symbol ON alerts(symbol, bar_start);
+
+-- The trader's plan for a session as it was set and changed: the sleep
+-- score, what was watched, the biases and the price alerts -- one row a
+-- change, written as it happens, so a crash loses nothing and a replay can
+-- one day apply each at its time. session_plan, below, is where it all
+-- ended up. A restart writes tickers.txt's lines again; harmless, the view
+-- reads the latest. (2026-12-21)
+CREATE TABLE IF NOT EXISTS session_log (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id   TEXT NOT NULL REFERENCES runs(run_id),
+    session  TEXT NOT NULL,         -- the trading date
+    at       TEXT NOT NULL,         -- when, ET
+    action   TEXT NOT NULL,         -- 'sleep' | 'watch' | 'unwatch' | 'bias' | 'unbias' | 'alert' | 'unalert'
+    symbol   TEXT,                  -- NULL for sleep
+    value    TEXT,                  -- sleep '6.5'; bias 'long' | 'short'; alert '> 150.00', '< pdl'
+    source   TEXT NOT NULL          -- 'file' (tickers.txt) | 'args' (--tickers) | 'position' (held at the start) | 'console' | 'track'
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_log ON session_log(session, at);
 """
 
 # Views are derived, so they are dropped and rebuilt on every connect rather than
@@ -382,6 +401,40 @@ CREATE VIEW latest_alerts AS
 SELECT * FROM alert_detail
 WHERE run_id IN (SELECT run_id FROM latest_run_per_session)
 ORDER BY session, alert_time;
+
+-- Where each session's plan ended up: a row a symbol ever watched, biased
+-- or alerted that day -- watched at the end or not, its bias, its alerts
+-- still set, and the session's last sleep score on every row. From the
+-- latest of each kind of change: watch/unwatch, bias/unbias, and per alert.
+DROP VIEW IF EXISTS session_plan;
+CREATE VIEW session_plan AS
+WITH ranked AS (
+    SELECT session, symbol, action, value, ROW_NUMBER() OVER (
+        PARTITION BY session, symbol, CASE
+            WHEN action IN ('watch', 'unwatch') THEN 'watch'
+            WHEN action IN ('bias', 'unbias') THEN 'bias'
+            ELSE 'alert ' || value END
+        ORDER BY at DESC, id DESC
+    ) AS rn
+    FROM session_log WHERE symbol IS NOT NULL
+),
+latest AS (SELECT * FROM ranked WHERE rn = 1),
+sleep AS (
+    SELECT session, value AS sleep FROM (
+        SELECT session, value, ROW_NUMBER() OVER (PARTITION BY session ORDER BY at DESC, id DESC) AS rn
+        FROM session_log WHERE action = 'sleep'
+    ) WHERE rn = 1
+)
+SELECT
+    l.session,
+    l.symbol,
+    MAX(CASE WHEN l.action = 'watch' THEN 1 WHEN l.action = 'unwatch' THEN 0 END) AS watched,
+    MAX(CASE WHEN l.action = 'bias' THEN l.value END)                           AS bias,
+    GROUP_CONCAT(CASE WHEN l.action = 'alert' THEN l.value END, ', ')          AS alerts,
+    CAST(s.sleep AS REAL)                                                     AS sleep
+FROM latest l LEFT JOIN sleep s ON s.session = l.session
+GROUP BY l.session, l.symbol
+ORDER BY l.session, l.symbol;
 """
 
 
@@ -580,6 +633,18 @@ class TriggerStore:
                 "source": "enter" if kind == "order_enter" else "track/trail",
             })
         return out
+
+    def record_plan(
+        self, run_id: str, session: date, at: datetime, action: str,
+        symbol: str | None, value: str | None, source: str,
+    ) -> None:
+        """One change to the session's plan; see the session_log table."""
+        self.conn.execute(
+            "INSERT INTO session_log (run_id, session, at, action, symbol, value, source)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (run_id, session.isoformat(), at.isoformat(), action, symbol, value, source),
+        )
+        self.conn.commit()
 
     def stop_moves(self, start: datetime, end: datetime) -> list[dict]:
         """Every stop astor moved from `start` up to `end`, oldest first: a

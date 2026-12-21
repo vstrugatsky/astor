@@ -1233,8 +1233,14 @@ async def cmd_live(args: argparse.Namespace) -> int:
         if extra:
             logger.info("Open positions not on the watchlist, adding: %s", ", ".join(extra))
 
+        # The session's plan, logged from here on (session_log)
+        driver.plan_store, driver.plan_run_id = store, run_id
+        if session_file.sleep is not None:
+            driver.log_plan("sleep", None, f"{session_file.sleep:g}", "file")
+        from_args = set(split_symbols(args.tickers)) - set(session_file.symbols)
+        sources = {s: "position" if s in extra else "args" if s in from_args else "file" for s in symbols}
         if symbols:
-            results = await driver.add_symbols(scanner, symbols, run_id, store)
+            results = await driver.add_symbols(scanner, symbols, run_id, store, sources)
             for sym, status in results.items():
                 logger.info("%s: %s", sym, status)
         # The checklist's ETFs: a symbol without one is warned about, not
@@ -1243,7 +1249,7 @@ async def cmd_live(args: argparse.Namespace) -> int:
         if warning := driver.etf_warning(symbols):
             print(warning)
         for spec in alert_specs:
-            print(f"  {driver.add_price_alert(scanner, spec)}")
+            print(f"  {driver.add_price_alert(scanner, spec, 'file')}")
 
 
         open_task = asyncio.create_task(

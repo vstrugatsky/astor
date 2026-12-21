@@ -859,6 +859,11 @@ def _minute_before(session, close: time) -> time:
 
 
 class LiveDriver:
+    # Where the session's plan is logged (TriggerStore.record_plan): set by
+    # `live` once its run exists; None writes nothing (tests, replay).
+    plan_store: TriggerStore | None = None
+    plan_run_id = ""
+
     def __init__(
         self, ib: IB, cache_dir: Path, bar_size: str = "1 min", dry_run_trail: bool = False
     ):
@@ -923,7 +928,19 @@ class LiveDriver:
 
     # -- price alerts ------------------------------------------------------
 
-    def add_price_alert(self, scanner: Scanner, spec: AlertSpec) -> str:
+    def log_plan(self, action: str, symbol: str | None, value: str | None, source: str = "console") -> None:
+        """A change to the session's plan, into session_log. Never in the
+        way of the change itself."""
+        if self.plan_store is None:
+            return
+        try:
+            self.plan_store.record_plan(
+                self.plan_run_id, self.session, datetime.now(ET), action, symbol, value, source,
+            )
+        except Exception:
+            logger.exception("session_log: %s %s %s not recorded", action, symbol or "", value or "")
+
+    def add_price_alert(self, scanner: Scanner, spec: AlertSpec, source: str = "console") -> str:
         """Set `spec` on a watched symbol. It starts from the side of the
         last close -- before the open, the prior session's close -- so a
         condition already true waits for a close back across."""
@@ -938,6 +955,7 @@ class LiveDriver:
             if watch is None:
                 return f"{sym} {spec.label()} is already set."
             watch.seed(now, levels, ind)
+            self.log_plan("bias", sym, "long" if spec.op == ">" else "short", source)
             was = f" (was {replaced.label()})" if replaced is not None else ""
             adr = f" -- ADR {levels.adr:.2f}" if levels is not None and levels.adr else " -- no ADR yet, so no signals"
             return f"bias set: {_bold(sym)} {spec.label()}{was}{adr}: avwap, pdc, pdh, pdl, reversal"
@@ -950,6 +968,7 @@ class LiveDriver:
             return f"{sym} has {have} daily closes -- not enough for ma{spec.ma}."
         if self.price_alerts.add(spec, start) is None:
             return f"{sym} {spec.label()} is already set."
+        self.log_plan("alert", sym, spec.label(), source)
         where = ""
         if now is not None and ref is not None:
             where = f" -- now {now:.2f} vs {ref:.2f}"
@@ -963,6 +982,11 @@ class LiveDriver:
         gone = self.price_alerts.remove(symbol, spec)
         if not gone:
             return f"No {symbol} alert{' ' + spec.label() if spec else ''} set."
+        for g in gone:
+            if g.kind == "bias":
+                self.log_plan("unbias", symbol, "long" if g.op == ">" else "short")
+            else:
+                self.log_plan("unalert", symbol, g.label())
         return f"removed: {', '.join(f'{symbol} {g.label()}' for g in gone)}"
 
     def price_alert_lines(self) -> list[str]:
@@ -1108,8 +1132,10 @@ class LiveDriver:
         symbols: list[str],
         run_id: str,
         store: TriggerStore,
+        sources: dict[str, str] | None = None,
     ) -> dict[str, str]:
         """Add one or more symbols. Returns {symbol: "pending" | "live" | "failed"}.
+        `sources`: why each was added, for session_log; 'console' if not said.
 
         "pending" means reference data (levels, volume curve) is fetched and
         cached, but it's before the open, so there's nothing to backfill and
@@ -1152,6 +1178,9 @@ class LiveDriver:
             for s in to_activate:
                 results[s] = "live"
 
+        for sym, status in results.items():
+            if status != "failed":
+                self.log_plan("watch", sym, None, (sources or {}).get(sym, "console"))
         return results
 
     async def remove_symbols(self, symbols: list[str]) -> dict[str, str]:
@@ -1171,6 +1200,8 @@ class LiveDriver:
                 results[sym] = "removed (was live)"
             else:
                 results[sym] = "not found"
+                continue
+            self.log_plan("unwatch", sym, None)
         return results
 
     # -- sell-rule tracking -------------------------------------------------
@@ -1268,7 +1299,7 @@ class LiveDriver:
                     )
 
         if symbol not in self._subs and symbol not in self._pending:
-            results = await self.add_symbols(scanner, [symbol], run_id, store)
+            results = await self.add_symbols(scanner, [symbol], run_id, store, {symbol: "track"})
             if results.get(symbol) == "failed":
                 return f"Could not subscribe {symbol} for bars; {verb} not started."
 
@@ -1694,6 +1725,7 @@ class LiveDriver:
         except CommandError as e:
             return str(e)
         was, self.sleep = self.sleep, sleep
+        self.log_plan("sleep", None, f"{sleep:g}")
         out = f"Sleep {sleep:g}" + (f" (was {was:g})" if was is not None and was != sleep else "")
         if self.tickers_path is None:
             return out + " -- this session only: no --tickers-file to save it in"

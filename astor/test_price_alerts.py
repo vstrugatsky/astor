@@ -524,6 +524,59 @@ def test_add_with_a_bias() -> None:
           [(["AAPL", "MSFT"], []), (["AAPL", "S"], []), (["AAPL", "S"], [])])
     raises("a bad alert, not a symbol list", split_add, "ASYS > foo")
 
+def test_session_plan_logged_and_where_it_ended() -> None:
+    """Each change to the plan a row in session_log; session_plan reads
+    where the day ended: KRMN watched then dropped, XE's bias flipped and
+    one of its alerts taken off, the sleep corrected."""
+    import tempfile
+    from datetime import date, datetime
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+    from zoneinfo import ZoneInfo
+
+    from astor.core.store import TriggerStore
+    from astor.drivers.live import LiveDriver
+
+    store = TriggerStore(Path(tempfile.mkdtemp()) / "t.db")
+    store.start_run("run", "live", {"session": "2026-12-21"})
+    d = LiveDriver.__new__(LiveDriver)
+    d.price_alerts, d._subs, d._pending, d.muted = PriceAlertBook(), {"XE": None}, set(), False
+    d.session, d.plan_store, d.plan_run_id = date(2026, 12, 21), store, "run"
+    d.sleep, d.tickers_path = None, None
+    scanner = NS(levels={"XE": _levels()}, curves={}, indicators={"XE": NS(
+        last_close=99.5, avwap=100.0, session_high=None, session_low=None, **_TRADED)})
+
+    et = ZoneInfo("America/New_York")
+    for at, action, sym, value, source in (
+        ("09:10", "sleep", None, "6", "file"), ("09:10", "watch", "XE", None, "file"),
+        ("11:40", "watch", "KRMN", None, "console"), ("14:30", "unwatch", "KRMN", None, "console"),
+    ):
+        h, m = map(int, at.split(":"))
+        store.record_plan("run", d.session, datetime(2026, 12, 21, h, m, tzinfo=et), action, sym, value, source)
+    d.add_price_alert(scanner, parse_alert("XE l"), "file")
+    d.add_price_alert(scanner, parse_alert("XE > pdh"), "file")
+    d.add_price_alert(scanner, parse_alert("XE < pdl"))
+    d.add_price_alert(scanner, parse_alert("XE s"))
+    d.remove_price_alerts("XE", parse_alert("XE < pdl"))
+    d.set_sleep("7.5")
+    log = store.conn.execute("SELECT action, symbol, value, source FROM session_log WHERE at > '2026-12-21T09:30' "
+                             "AND symbol IS NOT 'KRMN' ORDER BY id").fetchall()
+    check("the driver's changes, as made", log, [
+        ("bias", "XE", "long", "file"), ("alert", "XE", "> pdh", "file"), ("alert", "XE", "< pdl", "console"),
+        ("bias", "XE", "short", "console"), ("unalert", "XE", "< pdl", "console"), ("sleep", None, "7.5", "console"),
+    ])
+    plan = store.conn.execute("SELECT session, symbol, watched, bias, alerts, sleep FROM session_plan").fetchall()
+    check("where it ended", plan, [
+        ("2026-12-21", "KRMN", 0, None, None, 7.5),
+        ("2026-12-21", "XE", 1, "short", "> pdh", 7.5),
+    ])
+    d.remove_price_alerts("XE")
+    check("unalert all: the bias goes too", store.conn.execute(
+        "SELECT bias, alerts FROM session_plan WHERE symbol = 'XE'").fetchone(), (None, None))
+    d.plan_store = None
+    check("no store: nothing written, nothing in the way", d.add_price_alert(scanner, parse_alert("XE g2r")).startswith("alert set"), True)
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 
