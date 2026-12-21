@@ -126,7 +126,7 @@ class AlertSpec:
 
     def label(self) -> str:
         if self.kind in ("g2r", "r2g"):
-            return self.kind
+            return f"{self.op} pdc"  # said as typed most often, 2026-12-21
         if self.kind == "bias":
             return "long bias" if self.op == ">" else "short bias"
         what = (

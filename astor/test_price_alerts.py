@@ -278,6 +278,8 @@ def test_pdh_pdl_alerts() -> None:
           [AlertSpec("XYZ", "pdh", ">"), AlertSpec("XYZ", "pdl", "<"), AlertSpec("XYZ", "pdl", ">")])
     check("pdc is r2g and g2r", [parse_alert("XYZ > pdc"), parse_alert("XYZ < PDC")],
           [parse_alert("XYZ r2g"), parse_alert("XYZ g2r")])
+    check("and shown as pdc", [parse_alert("XYZ r2g").label(), parse_alert("XYZ g2r").label()],
+          ["> pdc", "< pdc"])
     check("labels", [parse_alert("XYZ > pdh").label(), parse_alert("XYZ < pdl").label()], ["> pdh", "< pdl"])
     check("levels", [reference(parse_alert(f"XYZ > {k}"), 100.0, _levels(), None) for k in ("pdh", "pdl")],
           [101.0, 99.0])
