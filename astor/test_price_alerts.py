@@ -146,19 +146,6 @@ def test_live_sets_from_the_last_close() -> None:
     check("ma without closes", d.add_price_alert(scanner, parse_alert("XYZ > ma50")), "XYZ has 0 daily closes -- not enough for ma50.")
 
 
-def test_alerts_file() -> None:
-    from astor.core.price_alerts import parse_alert_file
-
-    specs, errors = parse_alert_file(
-        "# nightly prep\nNVDA > 150\n\nqcom < 200   # under the base\nNVDA g2r\nNVDA > 50ma\nAMD >\n"
-    )
-    check("one a line, comments and blanks skipped", specs, [
-        AlertSpec("NVDA", "price", ">", price=150.0), AlertSpec("QCOM", "price", "<", price=200.0),
-        AlertSpec("NVDA", "g2r", "<"), AlertSpec("NVDA", "ma", ">", ma=50),
-    ])
-    check("a bad line named, not fatal", len(errors) == 1 and errors[0].startswith("line 7 'AMD >'"), True)
-
-
 def test_mute_silences_price_alerts() -> None:
     from datetime import datetime
     from types import SimpleNamespace as NS
@@ -237,7 +224,8 @@ def _run(watch, bars, ind=None):
 
 
 def test_bias_parsing() -> None:
-    from astor.core.price_alerts import parse_alert_file, parse_alerts
+    from astor.core.price_alerts import parse_alerts
+    from astor.core.session_file import parse_tickers_file
 
     check("short", parse_alert("AAPL s"), AlertSpec("AAPL", "bias", "<"))
     check("long, spelled out", parse_alert("aapl long"), AlertSpec("AAPL", "bias", ">"))
@@ -246,7 +234,7 @@ def test_bias_parsing() -> None:
         AlertSpec("AAPL", "ma", "<", ma=50),
     ])
     check("label", parse_alert("AAPL s").label(), "short bias")
-    check("in the file too", parse_alert_file("AAPL l, > ma20  # swing\n")[0],
+    check("in the file too", parse_tickers_file("alert AAPL l, > ma20  # swing\n")[0].alerts,
           [AlertSpec("AAPL", "bias", ">"), AlertSpec("AAPL", "ma", ">", ma=20)])
     raises("not a bias", parse_alert, "AAPL x")
 

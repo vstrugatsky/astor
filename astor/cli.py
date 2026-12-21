@@ -4,7 +4,7 @@
     uv run python -m astor.cli replay --date 2026-08-14 --tickers-file watchlist.txt \
         --start 09:30 --end 11:00
 
-    uv run python -m astor.cli live --tickers-file watchlist.txt
+    uv run python -m astor.cli live --tickers-file tickers.txt
         (then at the '> ' prompt: 'add TSLA,NVDA', 'remove TSLA',
         'track NVDA', 'track NVDA 137.50 130.10' or
         'track NVDA U1234566', 'trail NVDA', 'trail NVDA 137.50 130.10 U1234566',
@@ -14,9 +14,8 @@
         'enter SPCX short 20 stp 170.10 stop 172.01', 'stop SPCX 170.10',
         'stop SPCX 1/2 168.05 1/2 170.01', 'cancel SPCX', 'exit SPCX [lmt 168.20]'
         (--dry-run-trail covers these too)
-    uv run python -m astor.cli live --tickers-file watchlist.txt --alerts-file alerts.txt
-        (price alerts set ahead of time: 'NVDA > 150' a line, as typed after 'alert';
-        alerts.txt is read without the flag too, when there is one)
+        tickers.txt says it all, a keyword a line: 'sleep 7.5', 'watch TSAT, XE',
+        'long AGLT, ONDS', 'short PRGS', 'alert NVDA > 150' (see astor.core.session_file)
 
     uv run python -m astor.cli warm-cache --tickers-file broad_watchlist.txt
         (run overnight via cron so a mid-session Live 'add' hits disk, not IBKR)
@@ -64,8 +63,9 @@ from astor.core.order_entry import (
     parse_stop,
     parse_target,
 )
-from astor.core.price_alerts import parse_alert, parse_alert_file, parse_alerts
+from astor.core.price_alerts import parse_alert, parse_alerts
 from astor.core.scanner import Scanner
+from astor.core.session_file import TickersFile, parse_tickers_file, uses_keywords
 from astor.core.setups import ALL_SETUPS, SETUPS_BY_NAME, pace_label, rev_rvol_threshold
 from astor.core.store import TriggerStore
 from astor.core.trade_log import trading_day, trading_day_window
@@ -106,10 +106,6 @@ class _ETFormatter(logging.Formatter):
         return dt.strftime(datefmt or "%H:%M:%S")
 
 
-# live's price alerts set ahead of time, read when --alerts-file isn't given
-DEFAULT_ALERTS_FILE = "alerts.txt"
-
-
 def split_symbols(raw: str) -> list[str]:
     syms = [item.upper().replace(".", " ") for item in raw.replace(",", " ").split()]
     seen: dict[str, None] = {}
@@ -133,9 +129,13 @@ def split_add(raw: str) -> tuple[list[str], list]:
 
 
 def parse_symbols(args: argparse.Namespace) -> list[str]:
+    """--tickers-file's symbols and --tickers'. The file is tickers.txt's
+    keyword format ('watch TSAT, XE') or a plain list (universe.txt)."""
     raw = ""
     if args.tickers_file:
         raw = Path(args.tickers_file).read_text(encoding="utf-8")
+        if uses_keywords(raw):
+            raw = " ".join(s.replace(" ", ".") for s in parse_tickers_file(raw)[0].symbols)
         raw = "\n".join(
             line for line in raw.splitlines() if not line.strip().startswith("#")
         )
@@ -1156,7 +1156,19 @@ def _with_open_positions(symbols: list[str], held: list[str]) -> tuple[list[str]
 
 
 async def cmd_live(args: argparse.Namespace) -> int:
-    symbols = parse_symbols(args)
+    # tickers.txt: the sleep score, the watchlist, the biases and alerts.
+    # Its problems are reported, never fatal: the session starts anyway.
+    session_file, file_errors = TickersFile(), []
+    if args.tickers_file:
+        try:
+            session_file, file_errors = parse_tickers_file(Path(args.tickers_file).read_text(encoding="utf-8"))
+        except OSError as e:
+            file_errors = [f"{e} -- no sleep score, watchlist or alerts from it"]
+    else:
+        file_errors = ["no --tickers-file: no sleep score for the checklist"]
+    for e in file_errors:
+        logger.error("%s: %s", args.tickers_file or "tickers", e)
+    symbols = list(dict.fromkeys(session_file.watch + split_symbols(args.tickers)))
     setups, kwargs = _setups_and_kwargs(args)
     scanner = Scanner({}, setups, kwargs)
 
@@ -1175,6 +1187,7 @@ async def cmd_live(args: argparse.Namespace) -> int:
     try:
         driver = LiveDriver(ib, Path(args.cache_dir), args.bar_size, args.dry_run_trail)
         driver.max_loss = args.max_loss
+        driver.sleep = session_file.sleep
         # One set of biases: the alerts', and AVT's for its waived floors
         scanner.biases = driver.price_alerts.biases
         driver.start_background()
@@ -1211,24 +1224,11 @@ async def cmd_live(args: argparse.Namespace) -> int:
         # and is not this.
         held = sorted({p.contract.symbol for p in ib.positions() if num0(p.position)})
         symbols, extra = _with_open_positions(symbols, held)
-        # An alert needs its symbol watched, so the file's symbols join too.
-        # Without --alerts-file, alerts.txt if there is one: a file named but
-        # missing is an error, the default missing is just no alerts.
-        alert_specs: list = []
-        alerts_file = args.alerts_file or (
-            DEFAULT_ALERTS_FILE if Path(DEFAULT_ALERTS_FILE).exists() else ""
-        )
-        if alerts_file:
-            logger.info("Price alerts from %s", alerts_file)
-            try:
-                alert_specs, errors = parse_alert_file(Path(alerts_file).read_text(encoding="utf-8"))
-            except OSError as e:
-                errors = [str(e)]
-            for e in errors:
-                logger.error("%s: %s -- skipped", alerts_file, e)
-            symbols, extra_alerted = _with_open_positions(symbols, list(dict.fromkeys(s.symbol for s in alert_specs)))
-            if extra_alerted:
-                logger.info("Alerted symbols not on the watchlist, adding: %s", ", ".join(extra_alerted))
+        # A bias or alert needs its symbol watched, so theirs join too.
+        alert_specs = session_file.alerts
+        symbols, extra_alerted = _with_open_positions(symbols, list(dict.fromkeys(s.symbol for s in alert_specs)))
+        if extra_alerted:
+            logger.info("Biased and alerted symbols not on the watch line, adding: %s", ", ".join(extra_alerted))
         if extra:
             logger.info("Open positions not on the watchlist, adding: %s", ", ".join(extra))
 
@@ -1972,12 +1972,10 @@ def build_parser() -> argparse.ArgumentParser:
     lv.add_argument(
         "--tickers", default="", help="Comma or space separated, initial watchlist"
     )
-    lv.add_argument("--tickers-file", default="")
     lv.add_argument(
-        "--alerts-file", default="",
-        help="Price alerts set ahead of time, one a line as typed after 'alert' "
-        "('NVDA > 150', 'QCOM < avwap', 'NVDA g2r'); their symbols join the watchlist. "
-        f"Default: {DEFAULT_ALERTS_FILE}, when there is one",
+        "--tickers-file", default="",
+        help="tickers.txt: 'sleep 7.5', 'watch A, B', 'long C', 'short D', "
+        "'alert NVDA > 150' -- a keyword a line",
     )
     lv.add_argument(
         "--bar-size",

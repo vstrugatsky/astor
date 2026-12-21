@@ -16,6 +16,11 @@ Each item passes, fails, or can't be judged (n/a): no open or AVWAP before
 only what was judged -- "6/8", or "5/7" with one n/a. It is shown, never
 enforced: the trader's call, 2026-12-18.
 
+Last night's sleep, from tickers.txt, is one more item: 7 or more passes,
+under 6 fails, and in between counts half -- "6.5/9". The year's trades
+said it matters: sleep 4 or less won 16% of the time, 6 or more 39%
+(2026-12-20). Without a score in the file it isn't judged.
+
 The ticker -> ETF map is a second column in universe.txt ("NVDA SMH"). A
 line without one is fine, and warm-cache reads the ETF as one more symbol
 to warm, so its daily closes are cached for the MAs.
@@ -29,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 MAS = (50, 200)
+SLEEP_PASS, SLEEP_FAIL = 7.0, 6.0  # from SLEEP_PASS up passes, under SLEEP_FAIL fails
 
 
 @dataclass(frozen=True)
@@ -60,18 +66,33 @@ class Checklist:
     etf_items: list[Item] = field(default_factory=list)
     etf_problem: str = ""  # why there are no ETF items, if there aren't
     price: float | None = None  # the ticker's, as judged
+    sleep: float | None = None  # last night's, None when not given
 
     @property
     def all_items(self) -> list[Item]:
         return self.items + self.etf_items
 
     @property
-    def passed(self) -> int:
-        return sum(1 for i in self.all_items if i.ok)
+    def sleep_points(self) -> float | None:
+        return sleep_points(self.sleep)
+
+    @property
+    def passed(self) -> float:
+        return sum(1 for i in self.all_items if i.ok) + (self.sleep_points or 0)
 
     @property
     def judged(self) -> int:
-        return sum(1 for i in self.all_items if i.ok is not None)
+        return sum(1 for i in self.all_items if i.ok is not None) + (self.sleep is not None)
+
+    @property
+    def score(self) -> str:
+        return f"{self.passed:g}/{self.judged}"
+
+
+def sleep_points(sleep: float | None) -> float | None:
+    if sleep is None:
+        return None
+    return 1.0 if sleep >= SLEEP_PASS else 0.0 if sleep < SLEEP_FAIL else 0.5
 
 
 def moving_average(closes: Sequence[float], n: int, price: float) -> float | None:
@@ -101,17 +122,20 @@ def evaluate(snap: Snapshot, direction: str) -> list[Item]:
 
 def build(
     direction: str, snap: Snapshot, etf: str | None = None, etf_snap: Snapshot | None = None,
-    etf_problem: str = "",
+    etf_problem: str = "", sleep: float | None = None,
 ) -> Checklist:
     return Checklist(
         snap.symbol, direction, evaluate(snap, direction), etf,
         evaluate(etf_snap, direction) if etf_snap is not None else [], etf_problem, snap.price,
+        sleep,
     )
 
 
 # -- the lines ----------------------------------------------------------------
 
-_GREEN, _RED, _GREY, _BOLD, _RESET = "\033[32m", "\033[31m", "\033[90m", "\033[1m", "\033[0m"
+_GREEN, _RED, _YELLOW, _GREY, _BOLD, _RESET = (
+    "\033[32m", "\033[31m", "\033[33m", "\033[90m", "\033[1m", "\033[0m"
+)
 
 _WORDS = {
     # name: (long's pass, long's fail) -- a short's are swapped
@@ -134,10 +158,18 @@ def _item_text(item: Item, direction: str) -> str:
     return f"{_GREEN if item.ok else _RED}{'✓' if item.ok else '✗'} {words}{level}{_RESET}"
 
 
+def _sleep_text(sleep: float | None) -> str:
+    points = sleep_points(sleep)
+    if points is None:
+        return f"{_GREY}- sleep n/a{_RESET}"
+    color, mark = {1.0: (_GREEN, "✓"), 0.5: (_YELLOW, "~"), 0.0: (_RED, "✗")}[points]
+    return f"{color}{mark} slept {sleep:g}{_RESET}"
+
+
 def lines(c: Checklist) -> list[str]:
     width = max(len(c.symbol), len(c.etf or ""))
     out = [
-        f"{_BOLD}CHECK {c.symbol} {c.direction}  {c.passed}/{c.judged}{_RESET}",
+        f"{_BOLD}CHECK {c.symbol} {c.direction}  {c.score}{_RESET}   {_sleep_text(c.sleep)}",
         f"  {c.symbol:<{width}}  " + "   ".join(_item_text(i, c.direction) for i in c.items),
     ]
     if c.etf_items:
@@ -154,6 +186,7 @@ def record(c: Checklist) -> dict:
         "etf": c.etf,
         "passed": c.passed,
         "judged": c.judged,
+        "sleep": c.sleep,
         "items": {i.name: i.ok for i in c.items},
         "etf_items": {i.name: i.ok for i in c.etf_items},
         "levels": {i.name: i.level for i in c.items},

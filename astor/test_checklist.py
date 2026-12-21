@@ -153,6 +153,72 @@ def test_correl_args() -> None:
     check("junk", _correl_args("ORCL $$$"), None)
 
 
+def test_sleep_scores_one_half_or_none() -> None:
+    snap = tm.Snapshot("NVDA", 110.0, session_open=105.0, avwap=108.0, closes=FLAT)
+    for sleep, score, mark in ((7.0, "5/5", "\033[32m✓ slept 7"), (6.5, "4.5/5", "\033[33m~ slept 6.5"),
+                               (6.0, "4.5/5", "\033[33m~ slept 6"), (5.9, "4/5", "\033[31m✗ slept 5.9")):
+        c = tm.build("long", snap, sleep=sleep)
+        check(f"{sleep}: score", c.score, score)
+        check(f"{sleep}: shown", mark in tm.lines(c)[0], True)
+    c = tm.build("long", snap)
+    check("none: not judged", (c.score, "sleep n/a" in tm.lines(c)[0]), ("4/4", True))
+    check("kept in the record", tm.record(tm.build("long", snap, sleep=6.5))["sleep"], 6.5)
+
+
+def test_tickers_file() -> None:
+    from astor.core.price_alerts import AlertSpec
+    from astor.core.session_file import parse_tickers_file
+
+    f, errors = parse_tickers_file(
+        "# Monday\nsleep 6.5\nwatch TSAT, XE,ASTS\nwatch brk.b\nlong AGLT, ONDS\nshort PRGS\n"
+        "alert NVDA > 150\nalert META s, < 640\n"
+    )
+    check("no problems", errors, [])
+    check("sleep", f.sleep, 6.5)
+    check("watch lines add up", f.watch, ["TSAT", "XE", "ASTS", "BRK B"])
+    check("biases, then alerts, in file order", f.alerts, [
+        AlertSpec("AGLT", "bias", ">"), AlertSpec("ONDS", "bias", ">"), AlertSpec("PRGS", "bias", "<"),
+        AlertSpec("NVDA", "price", ">", price=150.0), AlertSpec("META", "bias", "<"),
+        AlertSpec("META", "price", "<", price=640.0),
+    ])
+    check("everything watched", f.symbols, ["TSAT", "XE", "ASTS", "BRK B", "AGLT", "ONDS", "PRGS", "NVDA", "META"])
+
+
+def test_tickers_file_problems() -> None:
+    from astor.core.session_file import parse_tickers_file
+
+    def errs(text):
+        return parse_tickers_file(text)[1]
+
+    check("no sleep: said", errs("watch XE\n")[0].startswith("no sleep score"), True)
+    for bad in ("3.9", "10.5", "7.25", "seven", ""):
+        (e,) = errs(f"sleep {bad}\n")
+        check(f"sleep '{bad}' refused", e.startswith("line 1"), True)
+    check("4 and 10 are in", [parse_tickers_file(f"sleep {v}\n")[0].sleep for v in ("4", "10", "9.5")], [4.0, 10.0, 9.5])
+    check("sleep twice", errs("sleep 7\nsleep 8\n"), ["line 2 'sleep 8': sleep given twice"])
+    check("long and short both", errs("sleep 7\nlong XE\nshort XE\n"), ["line 3 'short XE': XE is already long (line 2)"])
+    check("a plain symbol line", "not one of sleep" in errs("sleep 7\nTSAT, XE\n")[0], True)
+    check("a bad ticker", "$$ isn't a ticker" in errs("sleep 7\nwatch XE, $$\n")[0], True)
+    check("an empty list", "needs a comma-separated" in errs("sleep 7\nwatch\n")[0], True)
+    f, e = parse_tickers_file("sleep 7\nwatch XE\nalert AMD >\nwatch ANT\n")
+    check("a bad line skipped, the rest read", (f.watch, len(e)), (["XE", "ANT"], 1))
+
+
+def test_replay_reads_both_formats() -> None:
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from astor.cli import parse_symbols
+
+    with tempfile.TemporaryDirectory() as d:
+        new, old = Path(d, "tickers.txt"), Path(d, "universe.txt")
+        new.write_text("sleep 7\nwatch XE, brk.b\nshort PRGS\nalert NVDA > 150\n")
+        old.write_text("AA\nNVDA SMH\n# skip\n")
+        check("keywords", parse_symbols(SimpleNamespace(tickers_file=str(new), tickers="")), ["XE", "BRK B", "PRGS", "NVDA"])
+        check("plain", parse_symbols(SimpleNamespace(tickers_file=str(old), tickers="")), ["AA", "NVDA", "SMH"])
+
+
 # -- the driver ---------------------------------------------------------------
 
 def _driver(etfs: dict[str, str]):
@@ -160,6 +226,7 @@ def _driver(etfs: dict[str, str]):
 
     d = LiveDriver.__new__(LiveDriver)
     d.etfs, d._snapshots, d._pending = etfs, {}, set()
+    d.sleep = None
     d._subs = {"NVDA": object(), "SMH": object()}
     return d
 
@@ -177,6 +244,13 @@ def test_driver_judges_both_from_the_scanner() -> None:
     c = asyncio.run(_driver({"NVDA": "SMH"}).checklist(_scanner(), "NVDA", "long"))
     check("4/8", (c.etf, c.passed, c.judged), ("SMH", 4, 8))
     check("the price kept for the record", c.price, 110.0)
+
+
+def test_driver_adds_the_sessions_sleep() -> None:
+    d = _driver({"NVDA": "SMH"})
+    d.sleep = 6.5
+    c = asyncio.run(d.checklist(_scanner(), "NVDA", "long"))
+    check("4.5/9", c.score, "4.5/9")
 
 
 def test_driver_without_an_etf_judges_alone() -> None:

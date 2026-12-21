@@ -14,8 +14,8 @@ support or resistance, so the crossing itself needs nothing past it; the
 approach does, so chop right at the level is one alert (PL < 11.69 crossed
 9 times on 2026-12-11 without it). A condition already true when the alert
 is set, or within that 0.05 of it, waits for price to come from 0.05 away. Alerts re-arm -- every crossing fires -- and
-last for the session only -- or, set ahead of time, in a file `live` reads
-at the start (`--alerts-file`): one per line, as typed after `alert`.
+last for the session only -- or, set ahead of time, in tickers.txt: 'alert'
+lines, and 'long'/'short' for the biases (astor.core.session_file).
 
 The moving average is the one a chart draws on a daily bar still forming:
 the last N-1 daily closes and the price now. 'Green' and 'red' are against
@@ -284,23 +284,6 @@ class PriceAlertBook:
                 fired.append((a, ref))
             a.last = now
         return fired
-
-
-def parse_alert_file(text: str) -> tuple[list[AlertSpec], list[str]]:
-    """An alerts file: 'NVDA > 150' a line, as typed after `alert`; '#'
-    starts a comment. The alerts it sets, and a line for each it couldn't
-    read -- those are skipped, not fatal: the file was written the night
-    before, and the session should start anyway."""
-    specs, errors = [], []
-    for n, raw in enumerate(text.splitlines(), 1):
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        try:
-            specs.extend(parse_alerts(line))
-        except CommandError as e:
-            errors.append(f"line {n} '{line}': {e}")
-    return specs, errors
 
 
 @dataclass

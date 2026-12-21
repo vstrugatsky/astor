@@ -899,6 +899,8 @@ class LiveDriver:
         self.shortable = ShortableList()
         # The checklist's ticker -> ETF map, universe.txt's second column
         self.universe_path: Path = Path("universe.txt")
+        # Last night's sleep score, from tickers.txt: one more checklist item
+        self.sleep: float | None = None
         self.etfs: dict[str, str] = {}
         self._snapshots: dict[str, tuple[float, tm.Snapshot]] = {}
         self._background: set[asyncio.Task] = set()
@@ -1732,13 +1734,13 @@ class LiveDriver:
             return f"IBKR has no price for {symbol} -- no checklist."
         etf = self.etfs.get(symbol)
         if etf is None:
-            return tm.build(direction, snap, etf_problem=f"no ETF for {symbol} -- 'etf {symbol} ETF' to set one")
+            return tm.build(direction, snap, etf_problem=f"no ETF for {symbol} -- 'etf {symbol} ETF' to set one", sleep=self.sleep)
         if etf == symbol:
-            return tm.build(direction, snap)
+            return tm.build(direction, snap, sleep=self.sleep)
         etf_snap = await self._tm_snapshot(scanner, etf)
         if etf_snap is None or etf_snap.price is None:
-            return tm.build(direction, snap, etf, etf_problem=f"no data for {etf} -- judged {symbol} alone")
-        return tm.build(direction, snap, etf, etf_snap)
+            return tm.build(direction, snap, etf, etf_problem=f"no data for {etf} -- judged {symbol} alone", sleep=self.sleep)
+        return tm.build(direction, snap, etf, etf_snap, sleep=self.sleep)
 
     def record_checklist(
         self, store: TriggerStore, run_id: str, c: tm.Checklist, source: str, sent: bool | None,
