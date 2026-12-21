@@ -880,6 +880,44 @@ def test_overnight_is_20_to_4() -> None:
           [False, True, True, True, False, False])
 
 
+def test_a_failing_console_command_leaves_the_session_running() -> None:
+    """The KRMN buy's TypeError took the whole session down, trail and all
+    (2026-12-21): now a crash in one command is a red line, the next
+    command runs, and only quit ends it."""
+    import asyncio
+    import contextlib
+    import io
+    from types import SimpleNamespace as NS
+
+    import astor.cli as cli
+    from astor.drivers import console_io
+
+    typed = iter(["sleep 7", "sleep", "quit", "never reached"])
+    ran = []
+
+    async def prompt(loop, text):
+        return next(typed)
+
+    def set_sleep(rest):
+        ran.append(rest)
+        if rest:
+            raise TypeError("missing 1 required positional argument")
+        return "Sleep 7"
+
+    driver = NS(session="2026-12-21", symbol_count=lambda: 0, set_sleep=set_sleep)
+    keep = console_io.prompt
+    console_io.prompt = prompt
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            asyncio.run(cli._live_console(driver, None, "run", None, 0))
+    finally:
+        console_io.prompt = keep
+    check("both commands ran; quit still quits", ran, ["7", ""])
+    check("the failure shown", "'sleep 7' failed: TypeError" in out.getvalue(), True)
+    check("and the next answered", "Sleep 7" in out.getvalue(), True)
+
+
 def test_no_method_defined_twice() -> None:
     """A second def of a name in a class silently replaces the first, and
     ruff doesn't flag it: the checklist's LiveDriver._snapshot(scanner,

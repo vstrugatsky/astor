@@ -1451,271 +1451,280 @@ async def _live_console(
         line = line.strip()
         if not line:
             continue
-        cmd, _, rest = line.partition(" ")
-        cmd = cmd.lower()
-        # 'trail untrail TTMI' -- an earlier 'trail ...' recalled and edited
-        # into an untrail (2026-10-23) -- is the untrail.
-        if cmd in ("track", "trail"):
-            head, _, tail = rest.strip().partition(" ")
-            if head.lower() in ("untrack", "untrail"):
-                cmd, rest = head.lower(), tail
+        # One command's failure is a red line, not the end of the session:
+        # trail, track and the alerts run on behind the prompt (the KRMN
+        # buy took it all down, 2026-12-21). quit, Ctrl-C and cancellation
+        # aren't Exceptions, so they still end it.
+        try:
+            cmd, _, rest = line.partition(" ")
+            cmd = cmd.lower()
+            # 'trail untrail TTMI' -- an earlier 'trail ...' recalled and edited
+            # into an untrail (2026-10-23) -- is the untrail.
+            if cmd in ("track", "trail"):
+                head, _, tail = rest.strip().partition(" ")
+                if head.lower() in ("untrack", "untrail"):
+                    cmd, rest = head.lower(), tail
 
-        # 'exit' closes a position now, so only 'quit' leaves -- a bare
-        # 'exit' typed out of habit must not take the session down with it.
-        if cmd == "quit":
-            break
+            # 'exit' closes a position now, so only 'quit' leaves -- a bare
+            # 'exit' typed out of habit must not take the session down with it.
+            if cmd == "quit":
+                break
 
-        if cmd in _ORDER_PARSERS:
-            try:
-                req = _ORDER_PARSERS[cmd](rest)
-            except CommandError as e:
-                print(f"  {e}")
-                continue
-            if cmd in ("enter", "buy", "sell"):
-                ticket = await driver.prepare_entry(req)
-                if isinstance(ticket, str):
-                    print(f"  {ticket}")
-                    continue
-                print(f"  {ticket.summary}")
-                checked, warnings = await _show_checklist(driver, scanner, store, req.symbol, req.direction)
-                sent = await _confirm(loop)
-                if checked is not None:
-                    driver.record_checklist(store, run_id, checked, cmd, sent, warnings)
-                if not sent:
-                    print("  not sent")
-                    continue
-                print(f"  {await driver.send_entry(ticket, scanner, run_id, store)}")
-            elif cmd == "stop":
-                print(f"  {await driver.set_stop(req, run_id, store)}")
-            elif cmd in ("target", "tgt"):
-                print(f"  {await driver.set_target(req, run_id, store)}")
-            elif cmd == "cancel":
-                print(f"  {await driver.cancel(req, run_id, store)}")
-            else:
-                planned = await driver.plan_exit(req)
-                if isinstance(planned, str):
-                    print(f"  {planned}")
-                    continue
-                print(f"  {planned.summary}")
-                if not await _confirm(loop):
-                    print("  not sent")
-                    continue
-                print(f"  {await driver.exit_position(req, run_id, store)}")
-            continue
-
-        if cmd == "add":
-            try:
-                symbols, specs = split_add(rest)
-            except CommandError as e:
-                print(f"  {e}")
-                continue
-            if not symbols:
-                print("Usage: add SYM1,SYM2,...  or  add SYM l|s[, < PRICE ...]")
-                continue
-            # A bias or alert on a symbol already watched: just the alerts
-            watched = driver.status()
-            symbols = [s for s in symbols if not specs or (s not in watched["live"] and s not in watched["pending"])]
-            room = cap - driver.symbol_count() if cap else None
-            if room is not None and len(symbols) > room:
-                print(
-                    f"Only room for {room} more (cap {cap}, currently "
-                    f"{driver.symbol_count()}) -- add fewer or remove some first."
-                )
-                continue
-            results = await driver.add_symbols(scanner, symbols, run_id, store) if symbols else {}
-            for sym, status in results.items():
-                print(f"  {sym}: {status}")
-            added = [sym for sym, status in results.items() if status != "failed"]
-            if warning := driver.etf_warning(added):
-                print(f"  {warning}")
-            # After the add: a bias seeds from the day so far, backfilled
-            if specs and results.get(specs[0].symbol) != "failed":
-                for spec in specs:
-                    print(f"  {driver.add_price_alert(scanner, spec)}")
-            if results:
-                print(f"Tracking {driver.symbol_count()}/{cap or '∞'}")
-        elif cmd in ("remove", "rem", "rm"):
-            symbols = split_symbols(rest)
-            if not symbols:
-                print("Usage: remove SYM1,SYM2,...")
-                continue
-            results = await driver.remove_symbols(symbols)
-            for sym, status in results.items():
-                print(f"  {sym}: {status}")
-            print(f"Tracking {driver.symbol_count()}/{cap or '∞'}")
-        elif cmd in ("track", "trail"):
-            try:
-                parsed = parse_trade_command(rest, cmd)
-            except CommandError as e:
-                print(f"  {e}")
-                continue
-            symbol, entry, stop, account = parsed.symbol, parsed.entry, parsed.stop, parsed.account
-            if symbol not in driver.status()["live"] and symbol not in driver.status()["pending"]:
-                room = cap - driver.symbol_count() if cap else None
-                if room is not None and room < 1:
-                    print(f"No room to {cmd} {symbol} (cap {cap}, currently {driver.symbol_count()}).")
-                    continue
-            start = driver.track if cmd == "track" else driver.trail
-            msg = await start(scanner, symbol, entry, stop, run_id, store, account, plan=parsed.plan)
-            print(f"  {msg}")
-        elif cmd in ("untrack", "untrail"):
-            # An account narrows it to that account's trade; without one,
-            # every account's trade in the symbol goes. untrail ends trail
-            # alone; untrack ends track and trail alike.
-            words = rest.split()
-            account = account_token(words.pop()) if len(words) > 1 and is_account(words[-1]) else None
-            symbols = split_symbols(" ".join(words))
-            if not symbols:
-                print(f"Usage: {cmd} SYM1,SYM2,... [ACCOUNT]")
-                continue
-            try:
-                account = driver.resolve_account(account)
-            except CommandError as e:
-                print(f"  {e}")
-                continue
-            stop = driver.untrack if cmd == "untrack" else driver.untrail
-            for sym in symbols:
-                removed = stop(sym, account)
-                if not removed:
-                    print(f"  {sym}: not {'tracked' if cmd == 'untrack' else 'trailed'}")
-                    continue
-                where = ", ".join(t.account or "?" for t in removed)
-                print(f"  {sym}: {cmd}ed ({where})")
-                # the rule had already fired its exit: untrailing can't recall it
-                if any(t.state == "done" for t in removed):
-                    print(f"  {sym}: trail had already sent its exit -- check the position")
-        elif cmd == "check":
-            words = rest.split()
-            side = {"l": "long", "long": "long", "s": "short", "short": "short"}.get(
-                words[1].lower() if len(words) == 2 else ""
-            )
-            if side is None or not valid_symbol(words[0]):
-                print("  Usage: check SYM l|s  (e.g. 'check NVDA l')")
-                continue
-            checked, warnings = await _show_checklist(driver, scanner, store, words[0].upper(), side)
-            if checked is not None:
-                driver.record_checklist(store, run_id, checked, "check", None, warnings)
-        elif cmd == "correl":
-            parsed = _correl_args(rest)
-            if parsed is None:
-                print("  Usage: correl SYM ETF1,ETF2  (e.g. 'correl ORCL QQQ,IGV,WGMI')")
-                continue
-            symbol, candidates = parsed
-            try:
-                out = await _correl(driver._ref, symbol, candidates, driver.etfs.get(symbol))
-            except Exception as e:
-                logger.exception("correl for %s failed", symbol)
-                out = [f"correl failed: {e}"]
-            for line in out:
-                print(f"  {line}")
-        elif cmd == "sleep":
-            print(f"  {driver.set_sleep(rest)}")
-        elif cmd == "etf":
-            words = rest.split()
-            if len(words) != 2:
-                print("  Usage: etf SYM ETF  (e.g. 'etf NVDA SMH')")
-                continue
-            print(f"  {await driver.set_etf(words[0].upper(), words[1].upper())}")
-        elif cmd == "alert":
-            try:
-                specs = parse_alerts(rest)
-            except CommandError as e:
-                print(f"  {e}")
-                continue
-            for spec in specs:
-                print(f"  {driver.add_price_alert(scanner, spec)}")
-        elif cmd == "alerts":
-            for line in driver.price_alert_lines():
-                print(line)
-        elif cmd == "unalert":
-            words = rest.split(maxsplit=1)
-            if not words:
-                print("  Usage: unalert SYM [> 150 | < avwap | g2r | s ...]  (no condition: all of SYM's, bias too)")
-                continue
-            spec = None
-            if len(words) > 1:
+            if cmd in _ORDER_PARSERS:
                 try:
-                    spec = parse_alert(rest)
+                    req = _ORDER_PARSERS[cmd](rest)
                 except CommandError as e:
                     print(f"  {e}")
                     continue
-            print(f"  {driver.remove_price_alerts(words[0].upper().replace('.', ' '), spec)}")
-        elif cmd in ("mute", "unmute"):
-            driver.muted = cmd == "mute"
-            print(
-                "  Setup, price and bias alerts muted: still shown, no bell. track/trail/orders still ring."
-                if driver.muted else "  Setup, price and bias alerts unmuted."
-            )
-        elif cmd in ("pause", "resume"):
-            words = rest.split(maxsplit=1)
-            try:
-                setups, symbols = _pause_args(words, resume=cmd == "resume")
-            except CommandError as e:
-                print(f"  {e}")
+                if cmd in ("enter", "buy", "sell"):
+                    ticket = await driver.prepare_entry(req)
+                    if isinstance(ticket, str):
+                        print(f"  {ticket}")
+                        continue
+                    print(f"  {ticket.summary}")
+                    checked, warnings = await _show_checklist(driver, scanner, store, req.symbol, req.direction)
+                    sent = await _confirm(loop)
+                    if checked is not None:
+                        driver.record_checklist(store, run_id, checked, cmd, sent, warnings)
+                    if not sent:
+                        print("  not sent")
+                        continue
+                    print(f"  {await driver.send_entry(ticket, scanner, run_id, store)}")
+                elif cmd == "stop":
+                    print(f"  {await driver.set_stop(req, run_id, store)}")
+                elif cmd in ("target", "tgt"):
+                    print(f"  {await driver.set_target(req, run_id, store)}")
+                elif cmd == "cancel":
+                    print(f"  {await driver.cancel(req, run_id, store)}")
+                else:
+                    planned = await driver.plan_exit(req)
+                    if isinstance(planned, str):
+                        print(f"  {planned}")
+                        continue
+                    print(f"  {planned.summary}")
+                    if not await _confirm(loop):
+                        print("  not sent")
+                        continue
+                    print(f"  {await driver.exit_position(req, run_id, store)}")
                 continue
-            if cmd == "pause":
-                driver.pause(setups, symbols)
-                print(f"  Paused {', '.join(setups)} alerts on {', '.join(symbols)} -- still recorded; 'resume' undoes it.")
-            else:
-                gone = driver.resume(setups, symbols)
-                print(f"  Resumed {', '.join(f'{s} {sym}' for s, sym in gone)}." if gone else "  Nothing paused there.")
-        elif cmd in ("positions", "pos"):
-            for line in await driver.position_lines():
-                print(line)
-        elif cmd == "trades":
-            # IBKR's trading day, not the session live targets: started
-            # after the close, that's the next one, and today's after-hours
-            # fills would be missing (PL, 2026-12-11).
-            if rest.strip().lower() not in ("", "sheet"):
-                print("  Usage: trades [sheet]  ('sheet' also copies the exits as the trading sheet's rows)")
-                continue
-            day = trading_day(datetime.now(ET))
-            trades = await todays_trades(driver.ib, store, day)
-            for line in format_trades(trades, _pnl_color):
-                print(line)
-            if rest.strip():
-                start, end = trading_day_window(day, ET)
-                _to_clipboard(*sheet_rows(trades, store.stop_moves(start - CARRIED_LOOKBACK, end)))
-        elif cmd in ("list", "status", "tickers"):
-            tracked = driver.status()
-            total = len(tracked["live"]) + len(tracked["pending"])
-            print(f"Tracking {total}/{cap or '∞'}" + ("  (setup, price and bias alerts muted)" if driver.muted else ""))
-            if tracked["live"]:
-                print(f"  live    ({len(tracked['live'])}): {', '.join(tracked['live'])}")
-            if driver.paused:
-                by_setup: dict[str, list[str]] = {}
-                for setup, sym in sorted(driver.paused):
-                    by_setup.setdefault(setup, []).append(sym)
-                print("  paused: " + "; ".join(f"{s} {','.join(syms)}" for s, syms in by_setup.items()))
-            if tracked["pending"]:
-                print(
-                    f"  pending ({len(tracked['pending'])}): "
-                    f"{', '.join(tracked['pending'])}"
+
+            if cmd == "add":
+                try:
+                    symbols, specs = split_add(rest)
+                except CommandError as e:
+                    print(f"  {e}")
+                    continue
+                if not symbols:
+                    print("Usage: add SYM1,SYM2,...  or  add SYM l|s[, < PRICE ...]")
+                    continue
+                # A bias or alert on a symbol already watched: just the alerts
+                watched = driver.status()
+                symbols = [s for s in symbols if not specs or (s not in watched["live"] and s not in watched["pending"])]
+                room = cap - driver.symbol_count() if cap else None
+                if room is not None and len(symbols) > room:
+                    print(
+                        f"Only room for {room} more (cap {cap}, currently "
+                        f"{driver.symbol_count()}) -- add fewer or remove some first."
+                    )
+                    continue
+                results = await driver.add_symbols(scanner, symbols, run_id, store) if symbols else {}
+                for sym, status in results.items():
+                    print(f"  {sym}: {status}")
+                added = [sym for sym, status in results.items() if status != "failed"]
+                if warning := driver.etf_warning(added):
+                    print(f"  {warning}")
+                # After the add: a bias seeds from the day so far, backfilled
+                if specs and results.get(specs[0].symbol) != "failed":
+                    for spec in specs:
+                        print(f"  {driver.add_price_alert(scanner, spec)}")
+                if results:
+                    print(f"Tracking {driver.symbol_count()}/{cap or '∞'}")
+            elif cmd in ("remove", "rem", "rm"):
+                symbols = split_symbols(rest)
+                if not symbols:
+                    print("Usage: remove SYM1,SYM2,...")
+                    continue
+                results = await driver.remove_symbols(symbols)
+                for sym, status in results.items():
+                    print(f"  {sym}: {status}")
+                print(f"Tracking {driver.symbol_count()}/{cap or '∞'}")
+            elif cmd in ("track", "trail"):
+                try:
+                    parsed = parse_trade_command(rest, cmd)
+                except CommandError as e:
+                    print(f"  {e}")
+                    continue
+                symbol, entry, stop, account = parsed.symbol, parsed.entry, parsed.stop, parsed.account
+                if symbol not in driver.status()["live"] and symbol not in driver.status()["pending"]:
+                    room = cap - driver.symbol_count() if cap else None
+                    if room is not None and room < 1:
+                        print(f"No room to {cmd} {symbol} (cap {cap}, currently {driver.symbol_count()}).")
+                        continue
+                start = driver.track if cmd == "track" else driver.trail
+                msg = await start(scanner, symbol, entry, stop, run_id, store, account, plan=parsed.plan)
+                print(f"  {msg}")
+            elif cmd in ("untrack", "untrail"):
+                # An account narrows it to that account's trade; without one,
+                # every account's trade in the symbol goes. untrail ends trail
+                # alone; untrack ends track and trail alike.
+                words = rest.split()
+                account = account_token(words.pop()) if len(words) > 1 and is_account(words[-1]) else None
+                symbols = split_symbols(" ".join(words))
+                if not symbols:
+                    print(f"Usage: {cmd} SYM1,SYM2,... [ACCOUNT]")
+                    continue
+                try:
+                    account = driver.resolve_account(account)
+                except CommandError as e:
+                    print(f"  {e}")
+                    continue
+                stop = driver.untrack if cmd == "untrack" else driver.untrail
+                for sym in symbols:
+                    removed = stop(sym, account)
+                    if not removed:
+                        print(f"  {sym}: not {'tracked' if cmd == 'untrack' else 'trailed'}")
+                        continue
+                    where = ", ".join(t.account or "?" for t in removed)
+                    print(f"  {sym}: {cmd}ed ({where})")
+                    # the rule had already fired its exit: untrailing can't recall it
+                    if any(t.state == "done" for t in removed):
+                        print(f"  {sym}: trail had already sent its exit -- check the position")
+            elif cmd == "check":
+                words = rest.split()
+                side = {"l": "long", "long": "long", "s": "short", "short": "short"}.get(
+                    words[1].lower() if len(words) == 2 else ""
                 )
-            if not total:
-                print("  (none yet)")
-            if driver.tracker.trades:
-                print(f"  sell-rule tracking ({len(driver.tracker.trades)}):")
-                for trade in _by_symbol(driver.tracker.trades):
-                    sym = trade.symbol
-                    peak = f" peak {trade.peak:.2f}" if trade.peak is not None else ""
-                    where = f" [{trade.account}]" if trade.account else ""
+                if side is None or not valid_symbol(words[0]):
+                    print("  Usage: check SYM l|s  (e.g. 'check NVDA l')")
+                    continue
+                checked, warnings = await _show_checklist(driver, scanner, store, words[0].upper(), side)
+                if checked is not None:
+                    driver.record_checklist(store, run_id, checked, "check", None, warnings)
+            elif cmd == "correl":
+                parsed = _correl_args(rest)
+                if parsed is None:
+                    print("  Usage: correl SYM ETF1,ETF2  (e.g. 'correl ORCL QQQ,IGV,WGMI')")
+                    continue
+                symbol, candidates = parsed
+                try:
+                    out = await _correl(driver._ref, symbol, candidates, driver.etfs.get(symbol))
+                except Exception as e:
+                    logger.exception("correl for %s failed", symbol)
+                    out = [f"correl failed: {e}"]
+                for line in out:
+                    print(f"  {line}")
+            elif cmd == "sleep":
+                print(f"  {driver.set_sleep(rest)}")
+            elif cmd == "etf":
+                words = rest.split()
+                if len(words) != 2:
+                    print("  Usage: etf SYM ETF  (e.g. 'etf NVDA SMH')")
+                    continue
+                print(f"  {await driver.set_etf(words[0].upper(), words[1].upper())}")
+            elif cmd == "alert":
+                try:
+                    specs = parse_alerts(rest)
+                except CommandError as e:
+                    print(f"  {e}")
+                    continue
+                for spec in specs:
+                    print(f"  {driver.add_price_alert(scanner, spec)}")
+            elif cmd == "alerts":
+                for line in driver.price_alert_lines():
+                    print(line)
+            elif cmd == "unalert":
+                words = rest.split(maxsplit=1)
+                if not words:
+                    print("  Usage: unalert SYM [> 150 | < avwap | g2r | s ...]  (no condition: all of SYM's, bias too)")
+                    continue
+                spec = None
+                if len(words) > 1:
+                    try:
+                        spec = parse_alert(rest)
+                    except CommandError as e:
+                        print(f"  {e}")
+                        continue
+                print(f"  {driver.remove_price_alerts(words[0].upper().replace('.', ' '), spec)}")
+            elif cmd in ("mute", "unmute"):
+                driver.muted = cmd == "mute"
+                print(
+                    "  Setup, price and bias alerts muted: still shown, no bell. track/trail/orders still ring."
+                    if driver.muted else "  Setup, price and bias alerts unmuted."
+                )
+            elif cmd in ("pause", "resume"):
+                words = rest.split(maxsplit=1)
+                try:
+                    setups, symbols = _pause_args(words, resume=cmd == "resume")
+                except CommandError as e:
+                    print(f"  {e}")
+                    continue
+                if cmd == "pause":
+                    driver.pause(setups, symbols)
+                    print(f"  Paused {', '.join(setups)} alerts on {', '.join(symbols)} -- still recorded; 'resume' undoes it.")
+                else:
+                    gone = driver.resume(setups, symbols)
+                    print(f"  Resumed {', '.join(f'{s} {sym}' for s, sym in gone)}." if gone else "  Nothing paused there.")
+            elif cmd in ("positions", "pos"):
+                for line in await driver.position_lines():
+                    print(line)
+            elif cmd == "trades":
+                # IBKR's trading day, not the session live targets: started
+                # after the close, that's the next one, and today's after-hours
+                # fills would be missing (PL, 2026-12-11).
+                if rest.strip().lower() not in ("", "sheet"):
+                    print("  Usage: trades [sheet]  ('sheet' also copies the exits as the trading sheet's rows)")
+                    continue
+                day = trading_day(datetime.now(ET))
+                trades = await todays_trades(driver.ib, store, day)
+                for line in format_trades(trades, _pnl_color):
+                    print(line)
+                if rest.strip():
+                    start, end = trading_day_window(day, ET)
+                    _to_clipboard(*sheet_rows(trades, store.stop_moves(start - CARRIED_LOOKBACK, end)))
+            elif cmd in ("list", "status", "tickers"):
+                tracked = driver.status()
+                total = len(tracked["live"]) + len(tracked["pending"])
+                print(f"Tracking {total}/{cap or '∞'}" + ("  (setup, price and bias alerts muted)" if driver.muted else ""))
+                if tracked["live"]:
+                    print(f"  live    ({len(tracked['live'])}): {', '.join(tracked['live'])}")
+                if driver.paused:
+                    by_setup: dict[str, list[str]] = {}
+                    for setup, sym in sorted(driver.paused):
+                        by_setup.setdefault(setup, []).append(sym)
+                    print("  paused: " + "; ".join(f"{s} {','.join(syms)}" for s, syms in by_setup.items()))
+                if tracked["pending"]:
                     print(
-                        f"    {sym:<6} {trade.direction:<5} {trade.state:<8} "
-                        f"entry {trade.entry:.2f} stop {trade.stop:.2f} R {trade.r:.2f}{peak}{where}"
+                        f"  pending ({len(tracked['pending'])}): "
+                        f"{', '.join(tracked['pending'])}"
                     )
-            if driver.trailer.trades:
-                dry = ", dry run" if driver.executor.dry_run else ""
-                print(f"  trail ({len(driver.trailer.trades)}{dry}):")
-                for trade in _by_symbol(driver.trailer.trades):
-                    sym = trade.symbol
-                    print(
-                        f"    {sym:<6} {trade.direction:<5} {trade.state:<8} "
-                        f"entry {trade.entry:.2f} stop {trade.stop:.2f} R {trade.r:.2f}"
-                        f" peak {trade.peak:.2f} eod {trade.eod_exit:%H:%M} [{trade.account}]"
-                    )
-        else:
-            print(_CONSOLE_COMMANDS)
+                if not total:
+                    print("  (none yet)")
+                if driver.tracker.trades:
+                    print(f"  sell-rule tracking ({len(driver.tracker.trades)}):")
+                    for trade in _by_symbol(driver.tracker.trades):
+                        sym = trade.symbol
+                        peak = f" peak {trade.peak:.2f}" if trade.peak is not None else ""
+                        where = f" [{trade.account}]" if trade.account else ""
+                        print(
+                            f"    {sym:<6} {trade.direction:<5} {trade.state:<8} "
+                            f"entry {trade.entry:.2f} stop {trade.stop:.2f} R {trade.r:.2f}{peak}{where}"
+                        )
+                if driver.trailer.trades:
+                    dry = ", dry run" if driver.executor.dry_run else ""
+                    print(f"  trail ({len(driver.trailer.trades)}{dry}):")
+                    for trade in _by_symbol(driver.trailer.trades):
+                        sym = trade.symbol
+                        print(
+                            f"    {sym:<6} {trade.direction:<5} {trade.state:<8} "
+                            f"entry {trade.entry:.2f} stop {trade.stop:.2f} R {trade.r:.2f}"
+                            f" peak {trade.peak:.2f} eod {trade.eod_exit:%H:%M} [{trade.account}]"
+                        )
+            else:
+                print(_CONSOLE_COMMANDS)
+        except Exception as e:
+            logger.exception("console command %r failed", line)
+            failed = f"'{line}' failed: {e!r} -- the session goes on"
+            print(f"  {_accent(failed, _ANSI_RED)}")
 
 
 def _add_avt_args(p) -> None:
