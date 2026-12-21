@@ -1272,7 +1272,7 @@ _CONSOLE_COMMANDS = (
     "'untrail SYM [ACCOUNT]', 'untrack SYM [ACCOUNT]', "
     "'positions', 'trades [sheet]' (sheet: copy the exits as the trading sheet's rows), 'mute', 'unmute', 'pause SETUP SYM1,SYM2', 'resume [SETUP] SYM1,SYM2', "
     "'alert SYM > P|avwap|ma50|pdh|pdc', 'alert SYM < ...|pdl', 'alert SYM g2r|r2g' (= < pdc, > pdc), 'alert SYM l|s' (a bias: "
-    "avwap, r2g/g2r, pdh, pdl and reversal alerts its way), 'alert AAPL s, < 345' (on a 1-min close crossing; "
+    "avwap, pdc, pdh, pdl and reversal alerts its way), 'alert AAPL s, < 345' (on a 1-min close crossing; "
     "re-arms; this session only), 'alerts', 'unalert SYM [> P ...]', "
     "'check SYM l|s' (the entry checklist, also shown before buy/sell), 'etf SYM ETF' (the checklist's ETF), "
     "'sleep [N]' (last night's score, 4 to 10, for the checklist; saved in tickers.txt), "

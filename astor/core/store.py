@@ -356,8 +356,8 @@ SELECT
     json_extract(a.extras_json, '$.stop')                AS stop_price,
     json_extract(a.extras_json, '$.max_loss_dollars')    AS max_loss_dollars,
     -- Price-alert-only fields (kind 'price_alert'): the trader's own alerts
-    -- and biases. signal is the condition ('< 345.00', '> ma50', 'g2r') or
-    -- the bias's signal ('avwap', 'r2g', 'g2r', 'reversal'); bias is 1 for
+    -- and biases. signal is the condition ('< 345.00', '> ma50', '< pdc') or
+    -- the bias's signal ('avwap', 'pdc', 'pdh', 'pdl', 'reversal'); bias is 1 for
     -- a bias's; level is the price a plain alert crossed. rvol, above, is
     -- the day's RVOL at the alert.
     json_extract(a.extras_json, '$.signal')              AS signal,
@@ -440,6 +440,22 @@ class TriggerStore:
             " extras_json = json_set(extras_json, '$.signal', json_extract(extras_json, '$.condition'))"
             " WHERE kind = 'price_alert' AND direction = ''"
         )
+        # 2026-12-21: r2g/g2r became pdc -- a bias's signal 'pdc', a plain
+        # alert's '> pdc' / '< pdc' -- and rows from before with them.
+        self.conn.execute(
+            "UPDATE alerts SET extras_json = json_set(extras_json, '$.signal', 'pdc')"
+            " WHERE kind = 'price_alert' AND json_extract(extras_json, '$.bias')"
+            " AND json_extract(extras_json, '$.signal') IN ('r2g', 'g2r')"
+        )
+        for old, new in (("r2g", "> pdc"), ("g2r", "< pdc")):
+            self.conn.execute(
+                "UPDATE alerts SET extras_json = CASE WHEN json_extract(extras_json, '$.what') IS NULL"
+                " THEN json_set(extras_json, '$.signal', ?2)"
+                " ELSE json_set(extras_json, '$.signal', ?2,"
+                " '$.what', replace(json_extract(extras_json, '$.what'), ?1, ?2)) END"
+                " WHERE kind = 'price_alert' AND json_extract(extras_json, '$.signal') = ?1",
+                (old, new),
+            )
 
     def start_run(self, run_id: str, mode: str, params: dict) -> None:
         self.conn.execute(

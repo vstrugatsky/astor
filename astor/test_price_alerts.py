@@ -262,11 +262,15 @@ def test_bias_red_to_green_past_a_twentieth_of_adr() -> None:
     w = BiasWatch(parse_alert("XYZ l"))
     closes = [99.5, 100.1, 100.2, 100.05, 100.3, 99.9, 100.2, 99.8, 100.16]
     got = _run(w, _bars(*[(c, c, c) for c in closes]))
-    check("0.15 past the prior close; again only after 0.15 red", [("r2g" in g) for g in got],
+    check("0.15 past the prior close; again only after 0.15 red", [("pdc" in g) for g in got],
           [False, False, True, False, False, False, False, False, True])
     w = BiasWatch(parse_alert("XYZ s"))
     got = _run(w, _bars(*[(c, c, c) for c in (100.5, 99.9, 99.8)]))
-    check("short: g2r", got, [[], [], ["g2r"]])
+    check("short: down through it", got, [[], [], ["pdc"]])
+    w = BiasWatch(parse_alert("XYZ s"))
+    w.on_bar(_bars((100.5, 100.5, 100.5))[0], _levels(), None)
+    out = w.on_bar(_bars((99.8, 99.8, 99.8))[0], _levels(), None)
+    check("short's words", out, [("pdc", "green to red under PDC 100.00")])
 
 
 def test_pdh_pdl_alerts() -> None:
@@ -392,7 +396,7 @@ def test_bias_through_the_driver() -> None:
         return re.sub(r"\x1b\[[0-9;]*m", "", t)
 
     out = plain(d.add_price_alert(scanner, parse_alert("XYZ s")))
-    check("set", out, "bias set: XYZ short bias -- ADR 3.00: avwap, g2r, pdh, pdl, reversal")
+    check("set", out, "bias set: XYZ short bias -- ADR 3.00: avwap, pdc, pdh, pdl, reversal")
     out = plain(d.add_price_alert(scanner, parse_alert("XYZ l")))
     check("flipped", out.startswith("bias set: XYZ long bias (was short bias)"), True)
     recorded, shown = [], []
@@ -406,9 +410,9 @@ def test_bias_through_the_driver() -> None:
     finally:
         live._print_alert = keep
     check("recorded: both crossed on the one bar", recorded,
-          [("price_alert", "long", "avwap", 0.5), ("price_alert", "long", "r2g", 0.5)])
+          [("price_alert", "long", "avwap", 0.5), ("price_alert", "long", "pdc", 0.5)])
     check("shown", shown[0].endswith("PRICE ALERT XYZ long: crossed AVWAP 100.00, close 100.20, rvol 0.50"), True)
-    check("listed", [plain(x) for x in d.price_alert_lines()], ["  XYZ    long bias  avwap 1x, r2g 1x"])
+    check("listed", [plain(x) for x in d.price_alert_lines()], ["  XYZ    long bias  avwap 1x, pdc 1x"])
     check("unalert takes it", plain(d.remove_price_alerts("XYZ")), "removed: XYZ long bias")
 
 
@@ -431,7 +435,7 @@ def test_nothing_before_934_but_nothing_lost() -> None:
     book = PriceAlertBook()
     book.set_bias(parse_alert("XYZ l"))
     got = [[n for _, n, _ in book.on_bar(b, _levels(), NS(avwap=100.0, **_TRADED))] for b in held]
-    check("held from 9:31, fires at 9:34", got, [[], [], [], [], ["avwap", "r2g"]])
+    check("held from 9:31, fires at 9:34", got, [[], [], [], [], ["avwap", "pdc"]])
     faded = bars(99.8, 100.3, 100.4, 99.95, 100.05)
     book = PriceAlertBook()
     book.set_bias(parse_alert("XYZ l"))

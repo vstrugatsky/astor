@@ -32,8 +32,9 @@ long (a short mirrors it):
               0.05 ADR below AVWAP: a band either side of the line, so
               chop inside it is one alert (CRTO crossed 10 times on
               2026-12-09 when any close below re-armed it).
-    r2g       a close more than 0.05 ADR above the prior close; re-arms on
-              a close more than 0.05 ADR below it.
+    pdc       a close more than 0.05 ADR above the prior close -- red to
+              green; re-arms on a close more than 0.05 ADR below it. (r2g
+              and g2r until 2026-12-21.)
     pdh, pdl  the same across the prior day's high and its low: a long's
               breakout over PDH and its reclaim of PDL, a short's
               breakdown under PDL and its loss of PDH (2026-12-21).
@@ -388,8 +389,7 @@ class BiasWatch:
                 self.day_armed = True
             elif self.day_armed and self._past(close, pc) > BIAS_DAY_ADR * adr and not quiet:
                 self.day_armed = False
-                out.append(("r2g" if self.long else "g2r",
-                            f"{'red to green' if self.long else 'green to red'} past {pc:.2f}"))
+                out.append(("pdc", f"{'red to green over' if self.long else 'green to red under'} PDC {pc:.2f}"))
 
         for name, level in _pd_levels(levels):
             if self._past(close, level) < -BIAS_PD_ADR * adr:
