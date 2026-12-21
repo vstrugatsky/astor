@@ -6,6 +6,7 @@ with no IBKR in it, so every rule here is testable on hand-built input.
     alert SYM > ma50 | < ma20       ... past an N-day moving average, ma2 to ma200 (50ma too)
     alert SYM > pdh | < pdl         ... past the prior day's high or low (either way: > pdl too)
     alert SYM g2r | r2g             green to red / red to green on the day
+    alert SYM < pdc | > pdc         the same, said as the prior day's close
     alert SYM s | l                 a bias, short or long: see below
     alert SYM s, < 345, < ma50      several at once, ', ' between
 
@@ -69,7 +70,7 @@ from astor.core.types import BarEvent, DailyLevels
 MA_MAX = 200
 
 ALERT_USAGE = (
-    "alert SYM > PRICE|avwap|maN|pdh|pdl, alert SYM < ... (ma2 to ma200), alert SYM g2r|r2g,"
+    "alert SYM > PRICE|avwap|maN|pdh|pdl|pdc, alert SYM < ... (ma2 to ma200), alert SYM g2r|r2g (< pdc, > pdc),"
     " alert SYM l|s (a long or short bias), several with ', '"
     "  e.g. 'alert NVDA > 150', 'alert QCOM < avwap', 'alert AAPL s, < 345'"
 )
@@ -152,6 +153,8 @@ def parse_alert(rest: str) -> AlertSpec:
     op, what = tokens[1], tokens[2].lower()
     if what in ("avwap", "pdh", "pdl"):
         return AlertSpec(symbol, what, op)
+    if what == "pdc":  # the same alert as r2g / g2r, easier said
+        return AlertSpec(symbol, "r2g" if op == ">" else "g2r", op)
     if what.startswith("ma") or what.endswith("ma"):
         try:
             n = int(what[2:] if what.startswith("ma") else what[:-2])
@@ -163,7 +166,7 @@ def parse_alert(rest: str) -> AlertSpec:
     try:
         price = float(what)
     except ValueError:
-        raise CommandError(f"'{tokens[2]}' isn't a price, avwap, maN, pdh or pdl; {ALERT_USAGE}") from None
+        raise CommandError(f"'{tokens[2]}' isn't a price, avwap, maN, pdh, pdl or pdc; {ALERT_USAGE}") from None
     if price <= 0:
         raise CommandError("the price must be above 0")
     return AlertSpec(symbol, "price", op, price=round_to_tick(price))
