@@ -135,7 +135,7 @@ def test_entry_problems() -> None:
     kdk = dataclasses.replace(parse_enter("KDK s 6 stop 11.16"), target=-27.96)
     problems = entry_problems(kdk, 1.375, 0)
     check("a stop farther than the price, and a target under zero",
-          ["a typo?" in problems[0], "not above zero" in problems[1]], [True, True])
+          ["the wrong ticker?" in problems[0], "not above zero" in problems[1]], [True, True])
     check("a wide but real stop is fine", entry_problems(parse_enter("KDK s 6 stop 2.40"), 1.375, 0), [])
 
 
