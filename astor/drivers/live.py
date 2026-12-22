@@ -1790,6 +1790,7 @@ class LiveDriver:
             ind.session_open if ind is not None else None,
             ind.avwap if ind is not None else None,
             levels.closes if levels is not None else (),
+            tm.liquidity(levels.adv, levels.closes) if levels is not None else None,
         )
 
     async def checklist(self, scanner: Scanner, symbol: str, direction: str) -> tm.Checklist | str:

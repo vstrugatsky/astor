@@ -21,6 +21,15 @@ under 6 fails, and in between counts half -- "6.5/9". The year's trades
 said it matters: sleep 4 or less won 16% of the time, 6 or more 39%
 (2026-12-20). Without a score in the file it isn't judged.
 
+Liquidity is another, the ticker's alone: more than $30M a day and more
+than 1M shares a day passes, one of the two counts half, neither fails.
+Names under either line won 24% of the time and lost 43R over the year;
+the rest won 37% (2026-12-22). Both are averages over astor's ADR
+window, 14 sessions (the backtest's were 20), in the consolidated tape's terms: IBKR's daily volume runs about a fifth under
+it, so IBKR's figure is raised to match the backtest's. Shares come from
+the dollar figure over the average close -- the daily bars astor keeps
+carry no share volume. Without daily bars it isn't judged.
+
 The ticker -> ETF map is a second column in universe.txt ("NVDA SMH"). A
 line without one is fine, and warm-cache reads the ETF as one more symbol
 to warm, so its daily closes are cached for the MAs.
@@ -35,6 +44,9 @@ from pathlib import Path
 
 MAS = (50, 200)
 SLEEP_PASS, SLEEP_FAIL = 7.0, 6.0  # from SLEEP_PASS up passes, under SLEEP_FAIL fails
+LIQUID_DOLLARS, LIQUID_SHARES = 30e6, 1e6  # a day, over each passes
+IBKR_VOLUME = 0.8  # IBKR's daily volume against the consolidated tape's
+LIQUIDITY_SESSIONS = 14  # astor.drivers.replay's ADR_SESSIONS, which ADV uses
 
 
 @dataclass(frozen=True)
@@ -42,6 +54,28 @@ class Item:
     name: str  # "open", "avwap", "50ma", "200ma"
     ok: bool | None  # None: can't be judged
     level: float | None  # what the price was judged against
+
+
+@dataclass(frozen=True)
+class Liquidity:
+    """A day's average volume, in the consolidated tape's terms."""
+
+    dollars: float
+    shares: float
+
+    @property
+    def points(self) -> float:
+        return (self.dollars > LIQUID_DOLLARS) / 2 + (self.shares > LIQUID_SHARES) / 2
+
+
+def liquidity(adv: float, closes: Sequence[float]) -> Liquidity | None:
+    """From IBKR's dollar ADV (14 sessions) and the daily closes, None
+    without either."""
+    recent = [c for c in list(closes)[-LIQUIDITY_SESSIONS:] if c > 0]
+    if not adv or adv <= 0 or not recent:
+        return None
+    dollars = adv / IBKR_VOLUME
+    return Liquidity(dollars, dollars / (sum(recent) / len(recent)))
 
 
 @dataclass(frozen=True)
@@ -55,6 +89,7 @@ class Snapshot:
     session_open: float | None = None
     avwap: float | None = None
     closes: Sequence[float] = ()
+    liquidity: Liquidity | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +102,7 @@ class Checklist:
     etf_problem: str = ""  # why there are no ETF items, if there aren't
     price: float | None = None  # the ticker's, as judged
     sleep: float | None = None  # last night's, None when not given
+    liquidity: Liquidity | None = None  # the ticker's; None when not known
 
     @property
     def all_items(self) -> list[Item]:
@@ -78,11 +114,15 @@ class Checklist:
 
     @property
     def passed(self) -> float:
-        return sum(1 for i in self.all_items if i.ok) + (self.sleep_points or 0)
+        liquid = self.liquidity.points if self.liquidity is not None else 0
+        return sum(1 for i in self.all_items if i.ok) + (self.sleep_points or 0) + liquid
 
     @property
     def judged(self) -> int:
-        return sum(1 for i in self.all_items if i.ok is not None) + (self.sleep is not None)
+        return (
+            sum(1 for i in self.all_items if i.ok is not None)
+            + (self.sleep is not None) + (self.liquidity is not None)
+        )
 
     @property
     def score(self) -> str:
@@ -127,7 +167,7 @@ def build(
     return Checklist(
         snap.symbol, direction, evaluate(snap, direction), etf,
         evaluate(etf_snap, direction) if etf_snap is not None else [], etf_problem, snap.price,
-        sleep,
+        sleep, snap.liquidity,
     )
 
 
@@ -166,6 +206,21 @@ def _sleep_text(sleep: float | None) -> str:
     return f"{color}{mark} slept {sleep:g}{_RESET}"
 
 
+def _volume(x: float) -> str:
+    return f"{x / 1e9:.1f}B" if x >= 1e9 else f"{x / 1e6:.1f}M" if x >= 1e6 else f"{x / 1e3:.0f}k"
+
+
+def _liquidity_text(liq: Liquidity | None) -> str:
+    if liq is None:
+        return f"{_GREY}- n/a: no daily bars{_RESET}"
+
+    def part(ok: bool, text: str) -> str:
+        return f"{_GREEN}✓ {text}{_RESET}" if ok else f"{_RED}✗ {text}{_RESET}"
+
+    return (part(liq.dollars > LIQUID_DOLLARS, f"${_volume(liq.dollars)} a day") + "   "
+            + part(liq.shares > LIQUID_SHARES, f"{_volume(liq.shares)} shares a day"))
+
+
 def sleep_briefing(sleep: float) -> str:
     """The session's first word on last night's sleep. The year's trades
     (2026-12-20 backtest): 39% won on 6 or more, 16% on 4 or less."""
@@ -189,6 +244,7 @@ def lines(c: Checklist) -> list[str]:
         out.append(f"  {c.etf:<{width}}  " + "   ".join(_item_text(i, c.direction) for i in c.etf_items))
     elif c.etf_problem:
         out.append(f"  {_RED}{c.etf_problem}{_RESET}")
+    out.append(f"  {_BOLD}LIQUIDITY{_RESET}  {_liquidity_text(c.liquidity)}")
     return out
 
 
@@ -200,6 +256,10 @@ def record(c: Checklist) -> dict:
         "passed": c.passed,
         "judged": c.judged,
         "sleep": c.sleep,
+        "liquidity": None if c.liquidity is None else {
+            "dollars": round(c.liquidity.dollars), "shares": round(c.liquidity.shares),
+            "points": c.liquidity.points,
+        },
         "items": {i.name: i.ok for i in c.items},
         "etf_items": {i.name: i.ok for i in c.etf_items},
         "levels": {i.name: i.level for i in c.items},

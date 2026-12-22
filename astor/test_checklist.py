@@ -6,6 +6,7 @@ Run: python -m astor.test_checklist
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace as NS
 
 from astor.core import checklist as tm
@@ -72,9 +73,35 @@ def test_short_words_say_where_the_price_is() -> None:
     check("and 'down from open'", "✓ down from open 95.00" in line, True)
 
 
+def test_liquidity_scores_one_half_or_none() -> None:
+    """Over $30M and over 1M shares a day: 1; one of them: half; neither:
+    0 -- in the tape's terms, IBKR's ADV over 0.8, shares over the average
+    close. Thin names won 24% over the year, the rest 37% (2026-12-22)."""
+    liq = tm.liquidity(24e6 * 1.01, [10.0] * 30)
+    check("IBKR's $24.2M is the tape's $30.3M", round(liq.dollars / 1e6, 1), 30.3)
+    check("over a $10 average: 3.03M shares", round(liq.shares / 1e6, 2), 3.03)
+    check("the last 14 closes", round(tm.liquidity(8e6, [1.0] * 30 + [2.0] * 14).shares), 5_000_000)
+    check("no ADV or no closes: unknown", (tm.liquidity(0, [10.0]), tm.liquidity(5e6, [])), (None, None))
+    for adv, close, points in ((40e6, 20.0, 1.0), (40e6, 60.0, 0.5), (8e6, 2.0, 0.5), (8e6, 20.0, 0.0)):
+        check(f"${adv / 1e6:g}M at ${close:g}", tm.liquidity(adv, [close] * 14).points, points)
+
+    snap = tm.Snapshot("KDK", 1.4, session_open=1.43, avwap=1.38, closes=FLAT,
+                       liquidity=tm.liquidity(8e6, [1.4] * 14))
+    c = tm.build("short", snap)
+    check("half a point, one more judged", (c.passed - tm.build("short", replace(snap, liquidity=None)).passed,
+                                             c.judged), (0.5, 5))
+    line = tm.lines(c)[-1]
+    check("under its header", "LIQUIDITY" in line, True)
+    check("dollars thin, in red", "\033[31m✗ $10.0M a day" in line, True)
+    check("shares enough, in green", "\033[32m✓ 7.1M shares a day" in line, True)
+    check("kept in the record", tm.record(c)["liquidity"], {"dollars": 10_000_000, "shares": 7_142_857, "points": 0.5})
+    unknown = tm.build("short", replace(snap, liquidity=None))
+    check("unknown: n/a, not judged", ("n/a" in tm.lines(unknown)[-1], unknown.judged), (True, 4))
+
+
 def test_no_etf_says_so() -> None:
     c = tm.build("long", tm.Snapshot("ANT", 1.0), etf_problem="no ETF for ANT -- 'etf ANT ETF' to set one")
-    check("the problem shown", "no ETF for ANT" in tm.lines(c)[-1], True)
+    check("the problem shown", "no ETF for ANT" in tm.lines(c)[-2], True)
 
 
 def test_universe_etf_column() -> None:
@@ -292,7 +319,7 @@ def _driver(etfs: dict[str, str]):
 
 
 def _scanner():
-    levels = {s: NS(closes=tuple(FLAT), prev_close=100.0) for s in ("NVDA", "SMH")}
+    levels = {s: NS(closes=tuple(FLAT), prev_close=100.0, adv=4e9) for s in ("NVDA", "SMH")}
     ind = {
         "NVDA": NS(last_close=110.0, session_open=105.0, avwap=108.0),
         "SMH": NS(last_close=99.0, session_open=101.0, avwap=100.5),
@@ -302,7 +329,7 @@ def _scanner():
 
 def test_driver_judges_both_from_the_scanner() -> None:
     c = asyncio.run(_driver({"NVDA": "SMH"}).checklist(_scanner(), "NVDA", "long"))
-    check("4/8", (c.etf, c.passed, c.judged), ("SMH", 4, 8))
+    check("4/8, and liquid: 5/9", (c.etf, c.passed, c.judged), ("SMH", 5, 9))
     check("the price kept for the record", c.price, 110.0)
 
 
@@ -310,7 +337,7 @@ def test_driver_adds_the_sessions_sleep() -> None:
     d = _driver({"NVDA": "SMH"})
     d.sleep = 6.5
     c = asyncio.run(d.checklist(_scanner(), "NVDA", "long"))
-    check("4.5/9", c.score, "4.5/9")
+    check("4 + half for sleep + 1 liquid: 5.5/10", c.score, "5.5/10")
 
 
 def test_console_shows_the_warnings_under_the_checklist() -> None:
@@ -343,13 +370,13 @@ def test_console_shows_the_warnings_under_the_checklist() -> None:
 
 def test_driver_without_an_etf_judges_alone() -> None:
     c = asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long"))
-    check("4/4", (c.passed, c.judged), (4, 4))
+    check("4/4, and liquid", (c.passed, c.judged), (5, 5))
     check("and says why", "etf NVDA ETF" in c.etf_problem, True)
 
 
 def test_an_etf_mapped_to_itself_is_judged_alone() -> None:
     c = asyncio.run(_driver({"SMH": "SMH"}).checklist(_scanner(), "SMH", "short"))
-    check("4/4, no complaint", (c.passed, c.judged, c.etf_problem), (4, 4, ""))
+    check("4/4 and liquid, no complaint", (c.passed, c.judged, c.etf_problem), (5, 5, ""))
 
 
 def test_warning_names_only_unmapped_and_not_etfs() -> None:
