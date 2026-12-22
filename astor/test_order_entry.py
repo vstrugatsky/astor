@@ -641,6 +641,62 @@ def test_entry_sends_the_bracket_stop_last() -> None:
     check("ids recorded", "target_order_id" in out.extras, True)
 
 
+def test_a_target_refused_early_is_resent_without_it() -> None:
+    """MP, 2026-12-22: 10052 "Invalid time in force:GTC" on the EARLY+GTC
+    target -- a name with no overnight trading -- took the bracket with it.
+    Once the entry is dead, the bracket goes again, its target without
+    EARLY; while it might still be alive, nothing is resent."""
+    import asyncio
+    from types import SimpleNamespace as NS
+
+    from astor.drivers import orders
+    from astor.drivers.orders import OrderDesk, entry_orders
+
+    def desk_for(dies: bool):
+        placed, ids = [], iter(range(100, 200))
+
+        def place(contract, order):
+            if not order.orderId:
+                order.orderId = next(ids)
+            placed.append((order.orderType, order.orderId, order.parentId, order.includeEarly))
+            first = len(placed) <= 3
+            refused = first and order.orderType == "LMT" and order.parentId
+            status = "Cancelled" if first and (refused or (dies and not order.parentId)) else "Submitted"
+            if first and not order.parentId and not dies:
+                status = "PreSubmitted"
+            log = [NS(errorCode=10052, message="Invalid time in force:GTC")] if refused else []
+            return NS(order=order, orderStatus=NS(status=status), log=log,
+                      isDone=lambda: status == "Cancelled")
+
+        ib = NS(placeOrder=place, client=NS(getReqId=lambda: next(ids)), cancelOrder=lambda o: None)
+        return OrderDesk(ib, False, lambda *a: None, lambda *a: None), placed
+
+    def enter(desk):
+        parent, stop, target = entry_orders(parse_enter("MP 87 stop 37.89 tgt 42.29", "long"), "U1")
+        return asyncio.run(desk.enter(NS(symbol="MP"), parent, stop, target))[0]
+
+    desk, placed = desk_for(dies=True)
+    out = enter(desk)
+    check("sent the second time", out.ok, True)
+    check("six orders, three each time", len(placed), 6)
+    check("the second target without EARLY", [p[3] for p in placed if p[0] == "LMT"], [True, False])
+    check("new ids", len({p[1] for p in placed}), 6)
+    check("attached to the new entry", placed[4][2] == placed[3][1] == placed[5][2], True)
+    check("and says so", "target resent without overnight" in out.text, True)
+
+    async def gives_up(cond, timeout=0):
+        return cond()
+
+    real, orders._wait_for = orders._wait_for, gives_up
+    try:
+        desk, placed = desk_for(dies=False)
+        out = enter(desk)
+    finally:
+        orders._wait_for = real
+    check("an entry that may be alive: refused, not resent", (out.ok, len(placed)), (False, 3))
+    check("the reason shown", "10052" in out.text, True)
+
+
 def _target_trade(qty: float, price: float, oid: int = -9):
     from types import SimpleNamespace as NS
 

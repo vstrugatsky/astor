@@ -147,6 +147,9 @@ async def _wait_for(cond: Callable[[], bool], timeout: float = CONFIRM_TIMEOUT) 
 # match -- MRNA, 2026-12-17, the target's 481 read as a failed squeeze.
 _NOTICES = {481}
 
+# "Invalid time in force:GTC": EARLY+GTC on a name with no overnight trading.
+EARLY_REFUSED = 10052
+
 
 def _errors_since(trade: Trade, n: int) -> list[str]:
     """IBKR errors recorded on `trade` after its first `n` log entries."""
@@ -928,27 +931,34 @@ class OrderDesk(_OrderBase):
         ) + (f", target {describe_order(target)}" if target else "")
         if self.dry_run:
             return Outcome(True, f"{self._tag()}send {what}"), None, None
-        children = [o for o in (target, child) if o is not None]
-        if children:
-            # Held back until the last child is sent, so the entry can't
-            # fill without its stop attached. The stop goes last: it is the
-            # one that must be there.
-            parent.orderId = self.ib.client.getReqId()
-            parent.transmit = False
-            for o in children:
-                o.parentId = parent.orderId
-                o.transmit = False
-            children[-1].transmit = True
-        pt = self.ib.placeOrder(contract, parent)
-        placed = [self.ib.placeOrder(contract, o) for o in children]
+        def settled(sent: list[Trade]) -> Callable[[], bool]:
+            return lambda: all(t.orderStatus.status in _WORKING + ("Filled",) or t.isDone() for t in sent)
+
+        pt, placed = self._send(contract, parent, child, target)
+        await _wait_for(settled([pt] + placed))
+        retried = ""
+        if (
+            target is not None and target.includeEarly
+            and any(e.errorCode == EARLY_REFUSED for e in placed[0].log)
+        ):
+            # MP, 2026-12-22: a name that doesn't trade overnight at IBKR
+            # refuses EARLY+GTC, the bracket with it. Once that entry is
+            # dead for sure, the same bracket again, its target pre- and
+            # after-market only.
+            if not pt.isDone():
+                self.ib.cancelOrder(pt.order)
+            if await _wait_for(pt.isDone):
+                target.includeEarly = False
+                for o in (parent, child, target):
+                    if o is not None:
+                        o.orderId = o.parentId = 0
+                pt, placed = self._send(contract, parent, child, target)
+                retried = "; target resent without overnight -- not an overnight name at IBKR"
         ct = placed[-1] if child is not None else None
         tt = placed[0] if target is not None else None
         sent = [pt] + placed
-
-        def settled() -> bool:
-            return all(t.orderStatus.status in _WORKING + ("Filled",) or t.isDone() for t in sent)
-
-        await _wait_for(settled)
+        if retried:
+            await _wait_for(settled(sent))
         extras = {"entry_order_id": pt.order.orderId}
         if ct is not None:
             extras["stop_order_id"] = ct.order.orderId
@@ -958,7 +968,7 @@ class OrderDesk(_OrderBase):
         live = [t.orderStatus.status in _WORKING + ("Filled",) for t in sent]
         if all(live):
             note = f" ({'; '.join(errors)})" if errors else ""
-            return Outcome(True, f"sent {what}{note}", extras), pt, ct
+            return Outcome(True, f"sent {what}{note}{retried}", extras), pt, ct
         if any(t.isDone() for t in sent):
             # a refused child takes the parent with it at IBKR; cancel the
             # parent too in case it didn't
@@ -975,6 +985,25 @@ class OrderDesk(_OrderBase):
             " -- CHECK ORDERS",
             extras,
         ), pt, ct
+
+    def _send(
+        self, contract: Contract, parent: Order, child: Order | None, target: Order | None
+    ) -> tuple[Trade, list[Trade]]:
+        """Place the entry and its children: the entry, then the target, then the stop."""
+        children = [o for o in (target, child) if o is not None]
+        if children:
+            # Held back until the last child is sent, so the entry can't
+            # fill without its stop attached. The stop goes last: it is the
+            # one that must be there.
+            parent.orderId = self.ib.client.getReqId()
+            parent.transmit = False
+            for o in children:
+                o.parentId = parent.orderId
+                o.transmit = False
+            children[-1].transmit = True
+        pt = self.ib.placeOrder(contract, parent)
+        placed = [self.ib.placeOrder(contract, o) for o in children]
+        return pt, placed
 
     async def set_stops(
         self, contract: Contract, account: str, exit_side: str,
