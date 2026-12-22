@@ -165,6 +165,39 @@ def test_sleep_scores_one_half_or_none() -> None:
     check("kept in the record", tm.record(tm.build("long", snap, sleep=6.5))["sleep"], 6.5)
 
 
+def test_the_session_opens_with_last_nights_sleep() -> None:
+    """Green from 7, yellow from 6, red under: printed once, above the
+    first prompt -- after the command list, where it isn't buried."""
+    for sleep, color, words in ((7.5, "\033[32m", "rested"), (6.5, "\033[33m", "a bit short"),
+                                (6.0, "\033[33m", "a bit short"), (5.5, "\033[31m", "under 6")):
+        line = tm.sleep_briefing(sleep)
+        check(f"{sleep}", (line.startswith(color), f"Slept {sleep:g} -- {words}" in line), (True, True))
+
+    import contextlib
+    import io
+
+    import astor.cli as cli
+    from astor.drivers import console_io
+
+    def opening(sleep):
+        async def prompt(loop, text):
+            return "quit"
+
+        keep, console_io.prompt = console_io.prompt, prompt
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                asyncio.run(cli._live_console(NS(session="2026-12-22", symbol_count=lambda: 0, sleep=sleep),
+                                              None, "run", None, 0))
+        finally:
+            console_io.prompt = keep
+        return out.getvalue()
+
+    text = opening(5.5)
+    check("after the command list", text.index("Commands:") < text.index("Slept 5.5"), True)
+    check("none: nothing", "Slept" in opening(None), False)
+
+
 def test_tickers_file() -> None:
     from astor.core.price_alerts import AlertSpec
     from astor.core.session_file import parse_tickers_file

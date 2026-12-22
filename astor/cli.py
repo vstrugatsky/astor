@@ -54,6 +54,7 @@ from astor.core.checklist import (
     correl_lines,
     correlations,
     read_etfs,
+    sleep_briefing,
     valid_symbol,
 )
 from astor.core.checklist import lines as checklist_lines
@@ -1443,6 +1444,10 @@ async def _live_console(
         f"Tracking {driver.symbol_count()}/{cap or '∞'}. "
         + _CONSOLE_COMMANDS
     )
+    # Last before the first prompt, where it's seen; a missing score was
+    # reported with tickers.txt's problems
+    if getattr(driver, "sleep", None) is not None:
+        print(sleep_briefing(driver.sleep))
     while True:
         try:
             line = await console_io.prompt(loop, "> ")

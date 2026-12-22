@@ -166,6 +166,19 @@ def _sleep_text(sleep: float | None) -> str:
     return f"{color}{mark} slept {sleep:g}{_RESET}"
 
 
+def sleep_briefing(sleep: float) -> str:
+    """The session's first word on last night's sleep. The year's trades
+    (2026-12-20 backtest): 39% won on 6 or more, 16% on 4 or less."""
+    points = sleep_points(sleep)
+    if points == 1.0:
+        return f"{_GREEN}Slept {sleep:g} -- rested. Trade the plan: on 6 or more your trades won 39%.{_RESET}"
+    if points == 0.5:
+        return (f"{_YELLOW}Slept {sleep:g} -- a bit short. Take only the clean setups"
+                f" and mind the day's red lines.{_RESET}")
+    return (f"{_RED}Slept {sleep:g} -- under 6. Short nights cost you: on 4 or less your trades"
+            f" won 16%, against 39% on 6 or more. Size down, trade less, or sit the morning out.{_RESET}")
+
+
 def lines(c: Checklist) -> list[str]:
     width = max(len(c.symbol), len(c.etf or ""))
     out = [
