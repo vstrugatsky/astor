@@ -231,6 +231,40 @@ def eod_bar(i: int = 388) -> tuple[datetime, datetime]:
     return bar_time(i), bar_time(i + 1)
 
 
+def test_red_notice_from_10_min_then_every_5() -> None:
+    """At or under the entry 10 minutes in, and every 5 after while it
+    stays there: red 10-15 minutes in won 14-20% (2026-12-22)."""
+    tr = TrailTracker()
+    tr.track("NVDA", entry=100.0, stop=95.0, opened_at=OPEN)
+    fired = {}
+    for i, close in enumerate([99.5] * 9 + [100.0] + [99.0] * 5 + [101.0] * 5 + [99.8] * 6):
+        for a in tr.on_close("NVDA", close, bar_time(i), bar_time(i + 1)):
+            fired[i + 1] = (a.kind, a.minutes)
+    check("10 min (at the entry counts), 15; green at 20; 25", fired,
+          {10: ("red", 10), 15: ("red", 15), 25: ("red", 25)})
+    check("only a notice: still watching", tr.trades["NVDA", None].state, "watching")
+
+
+def test_red_notice_short_late_start_and_missed_bars() -> None:
+    tr = TrailTracker()
+    tr.track("ANT", entry=100.0, stop=105.0, opened_at=OPEN)  # short
+    check("trail started 30 min in, short over its entry: at once",
+          [(a.kind, a.minutes) for a in tr.on_close("ANT", 100.4, bar_time(30), bar_time(31))], [("red", 31)])
+    check("next at 35", tr.on_close("ANT", 100.4, bar_time(33), bar_time(34)), [])
+    check("a gap to 47: one notice, not three",
+          [(a.kind, a.minutes) for a in tr.on_close("ANT", 100.4, bar_time(46), bar_time(47))], [("red", 47)])
+    check("then 50", [a.minutes for a in tr.on_close("ANT", 100.4, bar_time(49), bar_time(50))], [50])
+
+
+def test_red_notice_without_an_entry_time_and_in_track() -> None:
+    tr = SellRuleTracker()
+    tr.track("NVDA", entry=100.0, stop=95.0)  # entry time unknown
+    out = []
+    for i in range(20, 32):
+        out += [(a.kind, a.minutes) for a in tr.on_close("NVDA", 99.0, bar_time(i), bar_time(i + 1))]
+    check("10 min from the first close seen, as a track alert", out, [("red", 10)])
+
+
 def test_trail_eod_exits_under_2r() -> None:
     tr = TrailTracker()
     tr.track("NVDA", entry=100.0, stop=95.0)

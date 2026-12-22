@@ -381,6 +381,8 @@ def _format_track_alert(alert: TrackAlert, trade: TrackedTrade) -> str:
             f" (target {trade.target_1r:.2f})"
             f"  ->  move stop to breakeven ({trade.entry:.2f}){_account_tag(trade.account)}"
         )
+    if alert.kind == "red":
+        return f"{header} {_red_text(trade, alert.close, alert.minutes)}{_account_tag(trade.account)}"
     # A short is covered, not sold.
     verb = "SELL" if trade.direction == "long" else "COVER"
     if alert.kind == "hold":
@@ -410,6 +412,16 @@ def _format_track_alert(alert: TrackAlert, trade: TrackedTrade) -> str:
     return (
         f"{header} {what} -- {why}"
         f"  (entry {trade.entry:.2f}, stop {trade.stop:.2f}, R {trade.r:.2f}){_account_tag(trade.account)}"
+    )
+
+
+def _red_text(trade: TrackedTrade, close: float, minutes: int) -> str:
+    """The red notice: at or under the entry, minutes in."""
+    return (
+        f"{_accent(f'still red {minutes} min in', _ANSI_RED)} @ {close:.2f}"
+        f" ({trade.gain_r(close):+.2f}R, entry {trade.entry:.2f})"
+        " -- best trades work in your favor right away;"
+        " red 10-15 min in won 14-20% this year: cut it?"
     )
 
 
@@ -447,6 +459,8 @@ def _format_trail_alert(action: TrailAction, trade: TrackedTrade, outcome: Outco
         why = f"+1R @ {action.close:.2f} (target {trade.target_1r:.2f})"
     elif action.kind == "hold":
         why = _hold_text(trade, action.close, action.limit)
+    elif action.kind == "red":
+        why = _red_text(trade, action.close, action.minutes)
     elif action.kind == "eod":
         hold = trade.plan.close_hold_r
         why = f"end-of-day: last close {action.close:.2f} is {trade.gain_r(action.close):+.2f}R" + (
@@ -469,7 +483,7 @@ def _format_trail_alert(action: TrailAction, trade: TrackedTrade, outcome: Outco
         why = f"{part}: {why}"
     elif action.kind == "exit" and not trade.plan.is_default:
         why = f"the rest: {why}"
-    if action.kind == "hold":
+    if action.kind in ("hold", "red"):
         return (
             f"{_trail_header(action.symbol, action.bar_start)} {trade.direction:<5} {why}"
             f"{_account_tag(trade.account)}"
@@ -1543,7 +1557,7 @@ class LiveDriver:
         try:
             if action.kind == "breakeven":
                 outcome = await self.executor.move_stop_to_breakeven(trade)
-            elif action.kind == "hold":
+            elif action.kind in ("hold", "red"):
                 outcome = Outcome(True, "nothing sent")
             elif action.kind == "eod":
                 outcome = await self.executor.exit(trade, EOD_ADAPTIVE_PRIORITY)

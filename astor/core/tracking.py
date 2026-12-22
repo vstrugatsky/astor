@@ -19,13 +19,13 @@ nothing to convert.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Literal
 
 from astor.core.exit_plan import ExitPlan, Leg
 
 State = Literal["watching", "armed", "done"]
-AlertKind = Literal["breakeven", "sell", "eod", "hold"]
+AlertKind = Literal["breakeven", "sell", "eod", "hold", "red"]
 
 
 @dataclass
@@ -60,6 +60,10 @@ class TrackedTrade:
     # the close rule has had its say for the day: an exit, or the notice
     # that the trade is held overnight
     eod_done: bool = False
+    # the red notice's clock: from the entry, else the first close seen;
+    # and its next check (RED_FIRST in, then every RED_EVERY)
+    red_from: datetime | None = None
+    red_next: datetime | None = None
 
     @property
     def close_level(self) -> float | None:
@@ -181,11 +185,20 @@ class TrackAlert:
     giveback: float = 0.0
     limit: float = 0.0
     whole: bool = False
+    minutes: int = 0  # a red notice: how long since the entry
 
 
 # -- trail: the same trade, managed rather than announced -------------------
 
-TrailActionKind = Literal["breakeven", "exit", "eod", "hold"]
+TrailActionKind = Literal["breakeven", "exit", "eod", "hold", "red"]
+
+# The red notice: a trade at or under its entry RED_FIRST after it, and
+# every RED_EVERY after that while it stays there. The year's morning
+# trades (2026-12-22): red 10 minutes in won 20%, 15 minutes in 14%,
+# against 45-48% for the green ones; cutting them then beat waiting for
+# the stop by about 25R. A notice for both track and trail -- trail sends
+# nothing on it.
+RED_FIRST, RED_EVERY = timedelta(minutes=10), timedelta(minutes=5)
 
 # The end-of-day rule: a trailed trade still open one minute before the
 # close exits unless it is up at least its plan's close_hold_r -- 2R
@@ -215,6 +228,7 @@ class TrailAction:
     # just its share, which rounding or a partly filled stop may have left
     # short of what is held
     whole: bool = False
+    minutes: int = 0  # a red notice: how long since the entry
 
 
 def giveback_limit(trade: TrackedTrade) -> float:
@@ -354,6 +368,8 @@ class TrailTracker(_Book):
             if actions:
                 actions[-1] = replace(actions[-1], whole=True)
             return actions
+        if (red := self._red(trade, close, bar_start, bar_end)) is not None:
+            actions.append(red)
 
         # Off the peak, not this close: a trade handed a peak already past
         # +1R gets its breakeven on the first close, wherever that is.
@@ -362,6 +378,29 @@ class TrailTracker(_Book):
             trade.armed_at = bar_start
             actions.append(TrailAction("breakeven", symbol, close, bar_start, account))
         return actions
+
+
+    @staticmethod
+    def _red(
+        trade: TrackedTrade, close: float, bar_start: datetime, bar_end: datetime | None,
+    ) -> TrailAction | None:
+        """The red notice, if a check falls due on this close and the trade
+        is at or under its entry. The clock runs from the entry, or from
+        the first close seen when the entry time isn't known; a check
+        missed (no bar in that minute) comes on the next close, once."""
+        end = bar_end or bar_start + timedelta(minutes=1)
+        if trade.red_from is None:
+            trade.red_from = trade.opened_at or bar_start
+            trade.red_next = trade.red_from + RED_FIRST
+        assert trade.red_next is not None
+        if end < trade.red_next:
+            return None
+        while trade.red_next <= end:
+            trade.red_next += RED_EVERY
+        if trade.gain_r(close) > 0:
+            return None
+        minutes = int((end - trade.red_from).total_seconds() // 60)
+        return TrailAction("red", trade.symbol, close, bar_start, trade.account, minutes=minutes)
 
 
 class SellRuleTracker(TrailTracker):
@@ -374,7 +413,9 @@ class SellRuleTracker(TrailTracker):
     a 0.5R giveback off the peak, and no end-of-day rule.)
     """
 
-    _KIND: dict[str, AlertKind] = {"breakeven": "breakeven", "exit": "sell", "eod": "eod", "hold": "hold"}
+    _KIND: dict[str, AlertKind] = {
+        "breakeven": "breakeven", "exit": "sell", "eod": "eod", "hold": "hold", "red": "red",
+    }
 
     def track(  # type: ignore[override]
         self,
@@ -397,7 +438,7 @@ class SellRuleTracker(TrailTracker):
         return [
             TrackAlert(
                 self._KIND[a.kind], a.symbol, a.close, a.bar_start, a.account,
-                a.rule, a.giveback, a.limit, a.whole,
+                a.rule, a.giveback, a.limit, a.whole, a.minutes,
             )
             for a in super().on_close(symbol, close, bar_start, bar_end, avwap, yard)
         ]
