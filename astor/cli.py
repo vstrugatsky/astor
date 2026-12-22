@@ -1580,6 +1580,11 @@ async def _live_console(
                     continue
                 stop = driver.untrack if cmd == "untrack" else driver.untrail
                 for sym in symbols:
+                    # only trail sends exits; a done track only sent a notice
+                    exited = [
+                        t for t in driver.trailer.trades.values()
+                        if t.symbol == sym and t.state == "done" and account in (None, t.account)
+                    ]
                     removed = stop(sym, account)
                     if not removed:
                         print(f"  {sym}: not {'tracked' if cmd == 'untrack' else 'trailed'}")
@@ -1587,7 +1592,7 @@ async def _live_console(
                     where = ", ".join(t.account or "?" for t in removed)
                     print(f"  {sym}: {cmd}ed ({where})")
                     # the rule had already fired its exit: untrailing can't recall it
-                    if any(t.state == "done" for t in removed):
+                    if exited:
                         print(f"  {sym}: trail had already sent its exit -- check the position")
             elif cmd == "check":
                 words = rest.split()

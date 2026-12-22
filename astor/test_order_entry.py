@@ -928,6 +928,42 @@ def test_a_failing_console_command_leaves_the_session_running() -> None:
     check("and the next answered", "Sleep 7" in out.getvalue(), True)
 
 
+def test_untrack_says_trail_exited_only_for_a_trail() -> None:
+    """MP, 2026-12-22: tracked from its fill, never trailed; track's
+    giveback notice left it done, and untrack said "trail had already sent
+    its exit". Only a done trail sent one."""
+    import asyncio
+    import contextlib
+    import io
+    from types import SimpleNamespace as NS
+
+    import astor.cli as cli
+    from astor.drivers import console_io
+
+    def run(trails):
+        typed = iter(["untrack MP", "quit"])
+
+        async def prompt(loop, text):
+            return next(typed)
+
+        done = NS(symbol="MP", account="U1", state="done")
+        driver = NS(session="2026-12-22", symbol_count=lambda: 0, resolve_account=lambda a: a,
+                    trailer=NS(trades={("MP", "U1"): done} if trails else {}),
+                    untrack=lambda sym, account: [done])
+        keep, console_io.prompt = console_io.prompt, prompt
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                asyncio.run(cli._live_console(driver, None, "run", None, 0))
+        finally:
+            console_io.prompt = keep
+        return out.getvalue()
+
+    check("a done track: untracked, nothing about trail",
+          ["untracked (U1)" in (o := run(False)), "trail had already" in o], [True, False])
+    check("a done trail: the warning", "trail had already sent its exit" in run(True), True)
+
+
 def test_no_method_defined_twice() -> None:
     """A second def of a name in a class silently replaces the first, and
     ruff doesn't flag it: the checklist's LiveDriver._snapshot(scanner,
