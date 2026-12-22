@@ -130,6 +130,14 @@ def test_entry_problems() -> None:
     check("long mkt ok", entry_problems(mkt_long, 100.0, 0), [])
     assert entry_problems(mkt_long, 98.0, 0), "long stop above the market"
 
+    # KDK, 2026-12-22: stop 11.16 typed for 1.416, short at 1.375
+    import dataclasses
+    kdk = dataclasses.replace(parse_enter("KDK s 6 stop 11.16"), target=-27.96)
+    problems = entry_problems(kdk, 1.375, 0)
+    check("a stop farther than the price, and a target under zero",
+          ["a typo?" in problems[0], "not above zero" in problems[1]], [True, True])
+    check("a wide but real stop is fine", entry_problems(parse_enter("KDK s 6 stop 2.40"), 1.375, 0), [])
+
 
 def test_stop_problems() -> None:
     check("long below", stop_problems([95, 97], True, 100.0), [])
