@@ -147,9 +147,6 @@ async def _wait_for(cond: Callable[[], bool], timeout: float = CONFIRM_TIMEOUT) 
 # match -- MRNA, 2026-12-17, the target's 481 read as a failed squeeze.
 _NOTICES = {481}
 
-# "Invalid time in force:GTC": EARLY+GTC on a name with no overnight trading.
-EARLY_REFUSED = 10052
-
 
 def _errors_since(trade: Trade, n: int) -> list[str]:
     """IBKR errors recorded on `trade` after its first `n` log entries."""
@@ -246,8 +243,8 @@ def entry_orders(
     """The entry, DAY, and attached to it the stop loss and the profit
     taker (`req.target`), both GTC. IBKR holds attached orders until the
     entry fills and cancels them with it; the two children are one-cancels-
-    all, a fill on either cutting the other. The target fills in regular
-    hours only, like the stop.
+    all, a fill on either cutting the other. The target works pre- and
+    after-market too, never overnight; the stop, regular hours only.
 
     A limit is a cap on the price, not a resting order: in regular hours
     it goes as an Adaptive limit -- worked inside the spread, never past
@@ -278,9 +275,11 @@ def entry_orders(
         if req.order_type == "STP":
             parent.auxPrice = dec(req.price)
     exit_side = "SELL" if req.action == "BUY" else "BUY"
-    # The target works in every session, overnight too (EARLY+GTC): a
-    # limit at the trader's price, so a thin print fills it no worse. The
-    # stop waits for regular hours, where a thin print can't set it off.
+    # The target works pre- and after-market too: a limit at the trader's
+    # price, so a thin print fills it no worse. Not overnight: IBKR refuses
+    # EARLY on a GTC order -- 10052 "Invalid time in force:GTC", MP,
+    # 2026-12-22, the bracket with it. The stop waits for regular hours,
+    # where a thin print can't set it off.
     target = None if req.target is None else Order(
         action=exit_side,
         totalQuantity=req.qty,
@@ -288,7 +287,6 @@ def entry_orders(
         lmtPrice=req.target,
         tif="GTC",
         outsideRth=True,
-        includeEarly=True,
         account=account,
     )
     if req.stop is None:
@@ -931,34 +929,27 @@ class OrderDesk(_OrderBase):
         ) + (f", target {describe_order(target)}" if target else "")
         if self.dry_run:
             return Outcome(True, f"{self._tag()}send {what}"), None, None
-        def settled(sent: list[Trade]) -> Callable[[], bool]:
-            return lambda: all(t.orderStatus.status in _WORKING + ("Filled",) or t.isDone() for t in sent)
-
-        pt, placed = self._send(contract, parent, child, target)
-        await _wait_for(settled([pt] + placed))
-        retried = ""
-        if (
-            target is not None and target.includeEarly
-            and any(e.errorCode == EARLY_REFUSED for e in placed[0].log)
-        ):
-            # MP, 2026-12-22: a name that doesn't trade overnight at IBKR
-            # refuses EARLY+GTC, the bracket with it. Once that entry is
-            # dead for sure, the same bracket again, its target pre- and
-            # after-market only.
-            if not pt.isDone():
-                self.ib.cancelOrder(pt.order)
-            if await _wait_for(pt.isDone):
-                target.includeEarly = False
-                for o in (parent, child, target):
-                    if o is not None:
-                        o.orderId = o.parentId = 0
-                pt, placed = self._send(contract, parent, child, target)
-                retried = "; target resent without overnight -- not an overnight name at IBKR"
+        children = [o for o in (target, child) if o is not None]
+        if children:
+            # Held back until the last child is sent, so the entry can't
+            # fill without its stop attached. The stop goes last: it is the
+            # one that must be there.
+            parent.orderId = self.ib.client.getReqId()
+            parent.transmit = False
+            for o in children:
+                o.parentId = parent.orderId
+                o.transmit = False
+            children[-1].transmit = True
+        pt = self.ib.placeOrder(contract, parent)
+        placed = [self.ib.placeOrder(contract, o) for o in children]
         ct = placed[-1] if child is not None else None
         tt = placed[0] if target is not None else None
         sent = [pt] + placed
-        if retried:
-            await _wait_for(settled(sent))
+
+        def settled() -> bool:
+            return all(t.orderStatus.status in _WORKING + ("Filled",) or t.isDone() for t in sent)
+
+        await _wait_for(settled)
         extras = {"entry_order_id": pt.order.orderId}
         if ct is not None:
             extras["stop_order_id"] = ct.order.orderId
@@ -968,7 +959,7 @@ class OrderDesk(_OrderBase):
         live = [t.orderStatus.status in _WORKING + ("Filled",) for t in sent]
         if all(live):
             note = f" ({'; '.join(errors)})" if errors else ""
-            return Outcome(True, f"sent {what}{note}{retried}", extras), pt, ct
+            return Outcome(True, f"sent {what}{note}", extras), pt, ct
         if any(t.isDone() for t in sent):
             # a refused child takes the parent with it at IBKR; cancel the
             # parent too in case it didn't
@@ -985,25 +976,6 @@ class OrderDesk(_OrderBase):
             " -- CHECK ORDERS",
             extras,
         ), pt, ct
-
-    def _send(
-        self, contract: Contract, parent: Order, child: Order | None, target: Order | None
-    ) -> tuple[Trade, list[Trade]]:
-        """Place the entry and its children: the entry, then the target, then the stop."""
-        children = [o for o in (target, child) if o is not None]
-        if children:
-            # Held back until the last child is sent, so the entry can't
-            # fill without its stop attached. The stop goes last: it is the
-            # one that must be there.
-            parent.orderId = self.ib.client.getReqId()
-            parent.transmit = False
-            for o in children:
-                o.parentId = parent.orderId
-                o.transmit = False
-            children[-1].transmit = True
-        pt = self.ib.placeOrder(contract, parent)
-        placed = [self.ib.placeOrder(contract, o) for o in children]
-        return pt, placed
 
     async def set_stops(
         self, contract: Contract, account: str, exit_side: str,

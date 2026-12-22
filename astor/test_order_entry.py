@@ -223,8 +223,9 @@ def test_overnight_limits_include_early() -> None:
     req = dataclasses.replace(parse_enter("SPCX 20 stop 172.01", "short"), target=165.0)
     for when, rth in ((night, False), (pre, False), (datetime(2026, 12, 15, 11, 0, tzinfo=ET), True)):
         _, _, target = entry_orders(req, "U7654329", in_rth=rth, now=when)
-        check(f"the target works every session, sent {when:%H:%M}", describe_order(target).endswith("EARLY+GTC")
-              and target.outsideRth, True)
+        check(f"the target is GTC outside RTH, never EARLY, sent {when:%H:%M}",
+              (describe_order(target).endswith(" LMT 165.00 GTC"), target.outsideRth, target.includeEarly),
+              (True, True, False))
 
 
 def test_untyped_entry_is_marked() -> None:
@@ -598,7 +599,8 @@ def test_target_is_attached_beside_the_stop() -> None:
     check("target: a GTC buy limit for all of it",
           (target.action, target.orderType, o_lmt(target), target.tif, o_qty(target)),
           ("BUY", "LMT", 165.0, "GTC", 20))
-    check("every session, overnight too", (target.outsideRth, target.includeEarly), (True, True))
+    check("pre- and after-market, not overnight: IBKR refuses EARLY+GTC",
+          (target.outsideRth, target.includeEarly), (True, False))
     _, _, none = entry_orders(parse_enter("SPCX 20 lmt 170.10 stop 172.01 tgt none", "short"), "U7654329")
     check("none: no target", none, None)
 
@@ -639,62 +641,6 @@ def test_entry_sends_the_bracket_stop_last() -> None:
     check("both children attached", [o.parentId for o in placed[1:]], [77, 77])
     check("ct is the stop", ct.order.orderType, "STP")
     check("ids recorded", "target_order_id" in out.extras, True)
-
-
-def test_a_target_refused_early_is_resent_without_it() -> None:
-    """MP, 2026-12-22: 10052 "Invalid time in force:GTC" on the EARLY+GTC
-    target -- a name with no overnight trading -- took the bracket with it.
-    Once the entry is dead, the bracket goes again, its target without
-    EARLY; while it might still be alive, nothing is resent."""
-    import asyncio
-    from types import SimpleNamespace as NS
-
-    from astor.drivers import orders
-    from astor.drivers.orders import OrderDesk, entry_orders
-
-    def desk_for(dies: bool):
-        placed, ids = [], iter(range(100, 200))
-
-        def place(contract, order):
-            if not order.orderId:
-                order.orderId = next(ids)
-            placed.append((order.orderType, order.orderId, order.parentId, order.includeEarly))
-            first = len(placed) <= 3
-            refused = first and order.orderType == "LMT" and order.parentId
-            status = "Cancelled" if first and (refused or (dies and not order.parentId)) else "Submitted"
-            if first and not order.parentId and not dies:
-                status = "PreSubmitted"
-            log = [NS(errorCode=10052, message="Invalid time in force:GTC")] if refused else []
-            return NS(order=order, orderStatus=NS(status=status), log=log,
-                      isDone=lambda: status == "Cancelled")
-
-        ib = NS(placeOrder=place, client=NS(getReqId=lambda: next(ids)), cancelOrder=lambda o: None)
-        return OrderDesk(ib, False, lambda *a: None, lambda *a: None), placed
-
-    def enter(desk):
-        parent, stop, target = entry_orders(parse_enter("MP 87 stop 37.89 tgt 42.29", "long"), "U1")
-        return asyncio.run(desk.enter(NS(symbol="MP"), parent, stop, target))[0]
-
-    desk, placed = desk_for(dies=True)
-    out = enter(desk)
-    check("sent the second time", out.ok, True)
-    check("six orders, three each time", len(placed), 6)
-    check("the second target without EARLY", [p[3] for p in placed if p[0] == "LMT"], [True, False])
-    check("new ids", len({p[1] for p in placed}), 6)
-    check("attached to the new entry", placed[4][2] == placed[3][1] == placed[5][2], True)
-    check("and says so", "target resent without overnight" in out.text, True)
-
-    async def gives_up(cond, timeout=0):
-        return cond()
-
-    real, orders._wait_for = orders._wait_for, gives_up
-    try:
-        desk, placed = desk_for(dies=False)
-        out = enter(desk)
-    finally:
-        orders._wait_for = real
-    check("an entry that may be alive: refused, not resent", (out.ok, len(placed)), (False, 3))
-    check("the reason shown", "10052" in out.text, True)
 
 
 def _target_trade(qty: float, price: float, oid: int = -9):
