@@ -1719,11 +1719,12 @@ class LiveDriver:
 
     def set_sleep(self, rest: str) -> str:
         """`sleep` shows the score; `sleep 7.5` sets it for the checklist
-        and saves it in tickers.txt, so a restart has it too."""
+        and saves it in tickers.txt, so a restart has it too. Either way,
+        the session's opening line on it follows."""
         if not rest.strip():
             if self.sleep is None:
                 return "No sleep score -- 'sleep N' (4 to 10) to set one."
-            return f"Sleep {self.sleep:g}: the checklist's ninth item."
+            return f"Sleep {self.sleep:g}: the checklist's ninth item.\n  {tm.sleep_briefing(self.sleep)}"
         try:
             sleep = parse_sleep(rest)
         except CommandError as e:
@@ -1731,14 +1732,17 @@ class LiveDriver:
         was, self.sleep = self.sleep, sleep
         self.log_plan("sleep", None, f"{sleep:g}")
         out = f"Sleep {sleep:g}" + (f" (was {was:g})" if was is not None and was != sleep else "")
+        return f"{out}{self._save_sleep(sleep)}\n  {tm.sleep_briefing(sleep)}"
+
+    def _save_sleep(self, sleep: float) -> str:
         if self.tickers_path is None:
-            return out + " -- this session only: no --tickers-file to save it in"
+            return " -- this session only: no --tickers-file to save it in"
         try:
             text = self.tickers_path.read_text(encoding="utf-8") if self.tickers_path.exists() else ""
             self.tickers_path.write_text(set_sleep(text, sleep), encoding="utf-8")
         except OSError as e:
-            return out + f" -- this session only: couldn't save it ({e})"
-        return out + f", saved in {self.tickers_path}"
+            return f" -- this session only: couldn't save it ({e})"
+        return f", saved in {self.tickers_path}"
 
     async def _tm_snapshot(self, scanner: Scanner, symbol: str) -> tm.Snapshot | None:
         """What `symbol` is judged from: the scanner's own data when it's on

@@ -250,15 +250,18 @@ def test_sleep_command() -> None:
     d = _driver({})
     check("none yet", d.set_sleep(""), "No sleep score -- 'sleep N' (4 to 10) to set one.")
     d.tickers_path = None
-    check("no file: this session only", d.set_sleep("6.5").endswith("this session only: no --tickers-file to save it in"), True)
+    first, briefing = d.set_sleep("6.5").split("\n")
+    check("no file: this session only", first.endswith("this session only: no --tickers-file to save it in"), True)
+    check("and the opening line follows", briefing, "  " + tm.sleep_briefing(6.5))
     check("refused", (d.set_sleep("11"), d.sleep), ("sleep 11 isn't from 4 to 10", 6.5))
     with tempfile.TemporaryDirectory() as tmp:
         d.tickers_path = Path(tmp, "tickers.txt")
         d.tickers_path.write_text("watch XE\nlong ONDS\n")
-        check("set and saved", d.set_sleep("7"), f"Sleep 7 (was 6.5), saved in {d.tickers_path}")
+        check("set and saved", d.set_sleep("7"),
+              f"Sleep 7 (was 6.5), saved in {d.tickers_path}\n  {tm.sleep_briefing(7)}")
         f, errors = parse_tickers_file(d.tickers_path.read_text())
         check("the file reads back", (f.sleep, f.watch, errors), (7.0, ["XE"], []))
-    check("shown", d.set_sleep(" "), "Sleep 7: the checklist's ninth item.")
+    check("shown", d.set_sleep(" "), f"Sleep 7: the checklist's ninth item.\n  {tm.sleep_briefing(7)}")
 
 
 def test_replay_reads_both_formats() -> None:
