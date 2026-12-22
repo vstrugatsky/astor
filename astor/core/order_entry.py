@@ -546,12 +546,12 @@ def entry_problems(req: EnterRequest, market: float | None, held: float) -> list
             problems.append(f"stop {req.stop:.2f} is not below the entry ({ref:.2f})")
         if not long and req.stop <= ref:
             problems.append(f"stop {req.stop:.2f} is not above the entry ({ref:.2f})")
-        # KDK, 2026-12-22: a short at 1.38, stop 11.16 for 1.416 -- sized to
+        # KDK, 2026-12-22: a short at 1.38 with KODK's stop, 11.16 -- sized to
         # 6 shares, its 3R target -27.96, and IBKR's 110 the first to say so
         if abs(req.stop - ref) > ref:
             problems.append(
                 f"stop {req.stop:.2f} is {abs(req.stop - ref):.2f} from the entry ({ref:.2f}),"
-                " more than the whole price -- a typo?"
+                " more than the whole price -- a typo, or the wrong ticker?"
             )
     if req.target is not None and req.target <= 0:
         problems.append(f"target {req.target:.2f} is not above zero -- check the stop")

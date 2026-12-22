@@ -130,7 +130,7 @@ def test_entry_problems() -> None:
     check("long mkt ok", entry_problems(mkt_long, 100.0, 0), [])
     assert entry_problems(mkt_long, 98.0, 0), "long stop above the market"
 
-    # KDK, 2026-12-22: stop 11.16 typed for 1.416, short at 1.375
+    # KDK, 2026-12-22: KODK's stop 11.16 on a KDK short at 1.375
     import dataclasses
     kdk = dataclasses.replace(parse_enter("KDK s 6 stop 11.16"), target=-27.96)
     problems = entry_problems(kdk, 1.375, 0)
