@@ -418,7 +418,7 @@ def _driver_holding(*held: tuple[str, str, float]):
     d = LiveDriver.__new__(LiveDriver)
     d.tracker, d.trailer, d._retired = SellRuleTracker(), TrailTracker(), {}
     positions = [NS(contract=NS(symbol=s), account=a, position=dec(n)) for s, a, n in held]
-    d.ib = NS(positions=lambda: positions)
+    d.ib = NS(positions=lambda: positions, fills=lambda: [])
     return d
 
 
@@ -448,13 +448,58 @@ def test_flat_position_ends_an_unnamed_trade_only_when_nothing_is_held() -> None
     check("held nowhere -> dropped", d.tracker.trades, {})
 
 
+def test_a_closed_position_waits_for_the_reentry_signal() -> None:
+    """MP sold at 40.00: the closing fill's side and price start the
+    watch; a close 0.2x the day's range over it rings RE-ENTRY once, and
+    not while the trader holds it again."""
+    import contextlib
+    import io
+    from types import SimpleNamespace as NS
+
+    from astor.core.types import BarEvent
+    from astor.drivers.live import ET as LET
+
+    d = _driver_holding()
+    d.exit_watch = {}
+    sold = NS(contract=NS(symbol="MP"), execution=NS(acctNumber="U1234566", side="SLD", price=dec(40.0),
+                                                     time=bar_time(20).astimezone(LET)))
+    bought = NS(contract=NS(symbol="MP"), execution=NS(acctNumber="U1234566", side="BOT", price=dec(39.0),
+                                                       time=bar_time(5).astimezone(LET)))
+    d.ib.fills = lambda: [bought, sold]
+    d._on_position(_flat("MP", "U1234566"))
+    w = d.exit_watch["MP"]
+    check("a sale closed a long at 40.00", (w.direction, w.exit_px), ("long", 40.0))
+
+    recorded = []
+    store = NS(record_alert=lambda *a: recorded.append(a), commit=lambda: None)
+    scanner = NS(levels={"MP": NS(prev_close=39.0)},
+                 indicators={"MP": NS(session_high=41.0, session_low=39.0, avwap=40.0)})
+
+    def bar(i, close):
+        return BarEvent("MP", bar_time(i), bar_time(i + 1), close, close, close, close, 1000.0)
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        d._on_reentry(scanner, bar(40, 40.3), "run", store)
+        d._on_reentry(scanner, bar(41, 40.4), "run", store)
+        d._on_reentry(scanner, bar(42, 40.6), "run", store)
+    text = out.getvalue()
+    check("one alert", (text.count("RE-ENTRY"), len(recorded)), (1, 1))
+    check("names the 0.25x signal", "the re-entry signal is a close over 40.50" in text, True)
+    d.exit_watch["MP"].alerted = False
+    d.ib.positions = lambda: [NS(contract=NS(symbol="MP"), account="U1234566", position=dec(10))]
+    with contextlib.redirect_stdout(io.StringIO()):
+        d._on_reentry(scanner, bar(43, 40.6), "run", store)
+    check("held again: quiet", len(recorded), 1)
+
+
 def _driver_short(avg_cost: float, shares: float = -91):
     from types import SimpleNamespace as NS
 
     d = _driver_holding()
     d._retired, d._subs, d._pending = {}, {"BAH"}, set()
     positions = [NS(contract=NS(symbol="BAH"), account="U1234566", position=dec(shares), avgCost=dec(avg_cost))]
-    d.ib = NS(positions=lambda: positions, managedAccounts=lambda: ["U1234566"])
+    d.ib = NS(positions=lambda: positions, managedAccounts=lambda: ["U1234566"], fills=lambda: [])
     return d
 
 

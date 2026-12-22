@@ -391,6 +391,44 @@ def test_day_warnings() -> None:
           "✗ XE already lost long today: −0.50R open from 10:20")
 
 
+def test_reentry_signal_under_warning_2() -> None:
+    """KRMN out at 40.00: the signal is a close over 40.00 + 0.25 x the
+    day's range; 5%+ the trade's way on the day is flagged -- re-entries
+    that far along lost (2026-12-22)."""
+    from astor.core.day_warnings import day_rs, warnings
+
+    rs, skipped = day_rs(_day_trades(), OPEN.date(), {"XE": 9.6, "BE": 49.0})
+    check("the last exit kept", [(x.symbol, x.exit) for x in rs], [("KRMN", 40.0), ("XE", 10.5), ("ANT", 19.0)])
+    lines = _plain(warnings(rs, [], "KRMN", "long", at(120), price=40.3, day_range=2.0, prev_close=39.0))
+    check("under warning 2: not yet", lines[2],
+          "  re-entry signal: a close over 40.50 (exit 40.00 + 0.25x today's range 2.00) -- not yet, now 40.30")
+    check("and the day so far", lines[3], "  +3.3% long's way on the day")
+    lines = _plain(warnings(rs, [], "KRMN", "long", at(120), price=41.2, day_range=2.0, prev_close=39.0))
+    check("reached, and 5.6% along: flagged",
+          (lines[2].endswith("reached, now 41.20"), lines[3]),
+          (True, "  ✗ +5.6% long's way on the day: re-entries 5%+ that way lost"))
+    check("no range before the open: no signal line",
+          len(warnings(rs, [], "KRMN", "long", at(120), price=40.3, prev_close=39.0)), 3)
+    rs, _ = day_rs(_day_trades(), OPEN.date(), {"XE": 9.0, "BE": 49.0})
+    check("a loser still open is an add: no signal", len(warnings(rs, [], "XE", "long", at(120), 9.0, 2.0, 9.5)), 2)
+
+
+def test_exit_watch_alerts_once_near_the_signal() -> None:
+    from astor.core.day_warnings import ExitWatch
+
+    w = ExitWatch("MP", "long", 40.0, at(30))
+    check("0.15x: not yet", w.on_close(40.3, at(60), 2.0, 39.0), None)
+    text = _plain([w.on_close(40.4, at(61), 2.0, 39.0)])[0]
+    check("0.2x: says where the signal is",
+          text, "close 40.40 is 0.20x today's range over your exit 40.00 -- the re-entry signal is a close over 40.50 (0.25x); +3.6% long's way on the day")
+    check("once", w.on_close(40.6, at(62), 2.0, 39.0), None)
+    short = ExitWatch("ANT", "short", 20.0, at(30))
+    check("a short: under the exit", "under your exit 20.00" in short.on_close(19.5, at(60), 2.0, 21.0), True)
+    late = ExitWatch("MP", "long", 40.0, at(30))
+    check("after 15:00: none", late.on_close(41.0, OPEN.replace(hour=15, minute=1), 2.0, 39.0), None)
+    check("no range: none", late.on_close(41.0, at(60), None, 39.0), None)
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 

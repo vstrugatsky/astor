@@ -321,8 +321,8 @@ def _driver(etfs: dict[str, str]):
 def _scanner():
     levels = {s: NS(closes=tuple(FLAT), prev_close=100.0, adv=4e9) for s in ("NVDA", "SMH")}
     ind = {
-        "NVDA": NS(last_close=110.0, session_open=105.0, avwap=108.0),
-        "SMH": NS(last_close=99.0, session_open=101.0, avwap=100.5),
+        "NVDA": NS(last_close=110.0, session_open=105.0, avwap=108.0, session_high=111.0, session_low=104.0),
+        "SMH": NS(last_close=99.0, session_open=101.0, avwap=100.5, session_high=102.0, session_low=98.5),
     }
     return NS(levels=levels, indicators=ind)
 

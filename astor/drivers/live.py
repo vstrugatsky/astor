@@ -942,6 +942,8 @@ class LiveDriver:
         # Dollars a stop-out may cost: sizes ORB entries (cli sets it from
         # --max-loss, the same budget the setups' alerts are sized to)
         self.max_loss = 100.0
+        # Tickers exited today, waiting on a close near the re-entry signal
+        self.exit_watch: dict[str, dw.ExitWatch] = {}
         ib.positionEvent += self._on_position
 
     # -- price alerts ------------------------------------------------------
@@ -1117,9 +1119,47 @@ class LiveDriver:
                 _print_order_notice(
                     sym, f"position closed {_account_tag(pos.account).strip()} -- no longer tracked/trailed"
                 )
+            self._watch_exit(sym, pos.account)
         except Exception:
             # ib_async event dispatch: log rather than lose it
             logger.exception("handling a position update failed")
+
+    def _watch_exit(self, symbol: str, account: str) -> None:
+        """The closing fill's price and side, for the RE-ENTRY alert: a
+        sale closed a long, a buy a short."""
+        fills = [
+            f for f in self.ib.fills()
+            if f.contract.symbol == symbol and f.execution.acctNumber == account
+        ]
+        if not fills:
+            return
+        last = max(fills, key=lambda f: f.execution.time)
+        direction = "long" if last.execution.side == "SLD" else "short"
+        self.exit_watch[symbol] = dw.ExitWatch(
+            symbol, direction, float(last.execution.price), last.execution.time.astimezone(ET),
+        )
+
+    def _on_reentry(self, scanner: Scanner, bar: BarEvent, run_id: str, store: TriggerStore) -> None:
+        watch = self.exit_watch.get(bar.symbol)
+        if watch is None or watch.alerted or bar.symbol in self.positions:
+            return
+        levels = scanner.levels.get(bar.symbol)
+        text = watch.on_close(
+            bar.close, bar.end, _avwap_inputs(scanner.indicators.get(bar.symbol))[1],
+            levels.prev_close if levels is not None and levels.prev_close else None,
+        )
+        if text is None:
+            return
+        store.record_alert(
+            run_id, "reentry", bar.symbol, watch.direction, bar.start, bar.close, datetime.now(ET),
+            {"exit": watch.exit_px, "exited_at": watch.at.isoformat(),
+             "text": re.sub(r"\x1b\[[0-9;]*m", "", text)},
+        )
+        store.commit()
+        _print_alert(
+            f"[{bar.start:%H:%M:%S} ET] {_accent('RE-ENTRY', _ANSI_BROWN)} {_symbol(bar.symbol)}"
+            f" {watch.direction:<5} {text}"
+        )
 
     @property
     def positions(self) -> set[str]:
@@ -1805,6 +1845,7 @@ class LiveDriver:
             ind.avwap if ind is not None else None,
             levels.closes if levels is not None else (),
             tm.liquidity(levels.adv, levels.closes) if levels is not None else None,
+            _avwap_inputs(ind)[1],
         )
 
     async def checklist(self, scanner: Scanner, symbol: str, direction: str) -> tm.Checklist | str:
@@ -1833,7 +1874,12 @@ class LiveDriver:
                 snap = await self._tm_snapshot(scanner, t.symbol)
                 prices[t.symbol] = snap.price if snap is not None else None
         rs, skipped = dw.day_rs(trades, day, prices)
-        return dw.warnings(rs, skipped, symbol, direction, now)
+        snap = await self._tm_snapshot(scanner, symbol)
+        return dw.warnings(
+            rs, skipped, symbol, direction, now,
+            snap.price if snap else None, snap.day_range if snap else None,
+            snap.closes[-1] if snap and snap.closes else None,
+        )
 
     def record_checklist(
         self, store: TriggerStore, run_id: str, c: tm.Checklist, source: str, sent: bool | None,
@@ -2786,6 +2832,8 @@ class LiveDriver:
                     )
                     store.commit()
                     _print_track_alert(track_alert, trade)
+
+                self._on_reentry(scanner, bar_event, run_id, store)
 
                 actions = self.trailer.on_close(
                     symbol, bar_event.close, bar_event.start, bar_event.end, avwap, yard

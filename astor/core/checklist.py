@@ -90,6 +90,7 @@ class Snapshot:
     avwap: float | None = None
     closes: Sequence[float] = ()
     liquidity: Liquidity | None = None
+    day_range: float | None = None  # ADR(1) so far, for the re-entry signal
 
 
 @dataclass(frozen=True)
