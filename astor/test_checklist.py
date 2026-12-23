@@ -99,9 +99,13 @@ def test_liquidity_scores_one_half_or_none() -> None:
     check("half a point, one more judged", (c.passed - tm.build("short", replace(snap, liquidity=None)).passed,
                                              c.judged), (0.5, 2))
     liq = [x for x in tm.lines(c) if "LIQUIDITY" in x]
-    check("dollars thin, in red", (liq[0].startswith("\033[31m✗"), _plain(liq)[0]), (True, "✗ LIQUIDITY   $10.0M a day"))
-    check("shares enough, in green", (liq[1].startswith("\033[32m✓"), _plain(liq)[1]),
-          (True, "✓ LIQUIDITY   7.1M shares a day"))
+    check("one line, half in yellow", (len(liq), liq[0].startswith("\033[33m~"), _plain(liq)[0]),
+          (1, True, "~ LIQUIDITY   $10.0M and 7.1M shares a day -- under $30M: thin names won 24%"))
+    for adv, close, mark, tail in ((40e6, 20.0, "\033[32m✓", "shares a day"),
+                                   (8e6, 20.0, "\033[31m✗", "under $30M and 1M shares: thin names won 24%")):
+        line = next(x for x in tm.lines(tm.build("short", replace(snap, liquidity=tm.liquidity(adv, [close] * 14))))
+                    if "LIQUIDITY" in x)
+        check(f"${adv / 1e6:g}M at ${close:g}", (line.startswith(mark), _plain([line])[0].endswith(tail)), (True, True))
     check("kept in the record", tm.record(c)["liquidity"], {"dollars": 10_000_000, "shares": 7_142_857, "points": 0.5})
     unknown = tm.build("short", replace(snap, liquidity=None))
     check("unknown: n/a, not judged", ("n/a" in next(x for x in tm.lines(unknown) if "LIQUIDITY" in x), unknown.judged), (True, 1))

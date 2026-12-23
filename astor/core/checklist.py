@@ -304,11 +304,16 @@ def _volume(x: float) -> str:
     return f"{x / 1e9:.1f}B" if x >= 1e9 else f"{x / 1e6:.1f}M" if x >= 1e6 else f"{x / 1e3:.0f}k"
 
 
-def _liquidity_checks(liq: Liquidity | None) -> list[str]:
+def _liquidity_check(liq: Liquidity | None) -> str:
+    """One line, like sleep's: ✓ both over, ~ one of the two, ✗ neither."""
     if liq is None:
-        return [_check(None, "LIQUIDITY", "n/a: no daily bars")]
-    return [_check(liq.dollars > LIQUID_DOLLARS, "LIQUIDITY", f"${_volume(liq.dollars)} a day"),
-            _check(liq.shares > LIQUID_SHARES, "LIQUIDITY", f"{_volume(liq.shares)} shares a day")]
+        return _check(None, "LIQUIDITY", "n/a: no daily bars")
+    text = f"${_volume(liq.dollars)} and {_volume(liq.shares)} shares a day"
+    if liq.points < 1:
+        thin = [w for w, ok in (("$30M", liq.dollars > LIQUID_DOLLARS), ("1M shares", liq.shares > LIQUID_SHARES))
+                if not ok]
+        text += f" -- under {' and '.join(thin)}: thin names won 24%"
+    return _check(liq.points, "LIQUIDITY", text)
 
 
 def _entry_check(at: time | None) -> str:
@@ -345,7 +350,7 @@ def lines(c: Checklist) -> list[str]:
     out = [f"{_BOLD}CHECK {c.symbol} {c.direction}  {c.score}{_RESET}", _sleep_check(c.sleep)]
     out += [_level_check(i, c.direction) for i in c.items if i.scored]
     out += [_move_check(i) for i in c.move_items]
-    out += _liquidity_checks(c.liquidity)
+    out.append(_liquidity_check(c.liquidity))
     out.append(_entry_check(c.at))
     context = [i for i in c.items if not i.scored]
     out.append(f"  {_GREY}not scored:{_RESET}")
