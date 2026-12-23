@@ -258,54 +258,67 @@ def _item_text(item: Item, direction: str) -> str:
     return f"{_GREEN if item.ok else _RED}{'✓' if item.ok else '✗'} {words}{level}{_RESET}"
 
 
-def _move_text(item: Item) -> str:
+_LABEL = 10  # the label column's width: "ENTRY TIME"
+
+
+def _check(ok: bool | float | None, label: str, text: str) -> str:
+    """One scored line, its mark in the first column: ✓ passed, ✗ failed,
+    ~ half (sleep 6-7), - n/a."""
+    if ok is None:
+        return f"{_GREY}- {label:<{_LABEL}}  {text}{_RESET}"
+    color, mark = (_YELLOW, "~") if ok == 0.5 else (_GREEN, "✓") if ok else (_RED, "✗")
+    return f"{color}{mark} {_BOLD}{label:<{_LABEL}}{_RESET}{color}  {text}{_RESET}"
+
+
+def _level_check(item: Item, direction: str) -> str:
+    up, down = _WORDS[item.name]
+    label = up.split()[-1]
+    if item.ok is None:
+        return _check(None, label, "n/a")
+    above = item.ok == (direction == "long")
+    return _check(item.ok, label, f"{(up if above else down).split()[0]} {item.level:.2f}")
+
+
+def _move_check(item: Item) -> str:
     if item.name == "rvol":
         if item.ok is None:
-            return f"{_GREY}- RVOL n/a{_RESET}"
+            return _check(None, "RVOL", "n/a")
         assert item.value is not None and item.level is not None
         if item.ok:
-            return f"{_GREEN}✓ RVOL {item.value:.2f}, over {item.level:g}{_RESET}"
-        return f"{_RED}✗ RVOL {item.value:.2f}, under {item.level:g}: low-RVOL longs won 25%{_RESET}"
+            return _check(True, "RVOL", f"{item.value:.2f}, over {item.level:g}")
+        return _check(False, "RVOL", f"{item.value:.2f}, under {item.level:g}: low-RVOL longs won 25%")
     if item.ok is None:
-        return f"{_GREY}- from open n/a{_RESET}"
+        return _check(None, "FROM OPEN", "n/a")
     assert item.value is not None
     if item.ok:
-        return f"{_GREEN}✓ {item.value:+.1f}% from open, under {EXTENDED_PCT:g}%{_RESET}"
-    return (f"{_RED}✗ {item.value:+.1f}% from open: longs {EXTENDED_PCT:g}%+ above it"
-            f" won 2 of 22{_RESET}")
+        return _check(True, "FROM OPEN", f"{item.value:+.1f}%, under {EXTENDED_PCT:g}%")
+    return _check(False, "FROM OPEN", f"{item.value:+.1f}%: longs {EXTENDED_PCT:g}%+ above the open won 2 of 22")
 
 
-def _sleep_text(sleep: float | None) -> str:
+def _sleep_check(sleep: float | None) -> str:
     points = sleep_points(sleep)
-    if points is None:
-        return f"{_GREY}- sleep n/a{_RESET}"
-    color, mark = {1.0: (_GREEN, "✓"), 0.5: (_YELLOW, "~"), 0.0: (_RED, "✗")}[points]
-    return f"{color}{mark} slept {sleep:g}{_RESET}"
+    return _check(None, "SLEEP", "n/a") if points is None else _check(points, "SLEEP", f"slept {sleep:g}")
 
 
 def _volume(x: float) -> str:
     return f"{x / 1e9:.1f}B" if x >= 1e9 else f"{x / 1e6:.1f}M" if x >= 1e6 else f"{x / 1e3:.0f}k"
 
 
-def _liquidity_text(liq: Liquidity | None) -> str:
+def _liquidity_checks(liq: Liquidity | None) -> list[str]:
     if liq is None:
-        return f"{_GREY}- n/a: no daily bars{_RESET}"
-
-    def part(ok: bool, text: str) -> str:
-        return f"{_GREEN}✓ {text}{_RESET}" if ok else f"{_RED}✗ {text}{_RESET}"
-
-    return (part(liq.dollars > LIQUID_DOLLARS, f"${_volume(liq.dollars)} a day") + "   "
-            + part(liq.shares > LIQUID_SHARES, f"{_volume(liq.shares)} shares a day"))
+        return [_check(None, "LIQUIDITY", "n/a: no daily bars")]
+    return [_check(liq.dollars > LIQUID_DOLLARS, "LIQUIDITY", f"${_volume(liq.dollars)} a day"),
+            _check(liq.shares > LIQUID_SHARES, "LIQUIDITY", f"{_volume(liq.shares)} shares a day")]
 
 
-def _entry_text(at: time | None) -> str:
+def _entry_check(at: time | None) -> str:
     points = entry_points(at)
     if points is None:
-        return f"{_GREY}- n/a: outside 9:30-16:00 ET{_RESET}"
+        return _check(None, "ENTRY TIME", "n/a: outside 9:30-16:00 ET")
     if points < 0:
-        return (f"{_RED}✗ {at:%H:%M} ET, before 9:55: the first 25 minutes won 31% and lost 27R"
-                f" this year (-1){_RESET}")
-    return f"{_GREEN}✓ {at:%H:%M} ET, from 9:55 on{_RESET}"
+        return _check(False, "ENTRY TIME", f"{at:%H:%M} ET, before 9:55: the first 25 minutes won 31%"
+                                           " and lost 27R this year (-1)")
+    return _check(True, "ENTRY TIME", f"{at:%H:%M} ET, from 9:55 on")
 
 
 def sleep_briefing(sleep: float) -> str:
@@ -322,27 +335,24 @@ def sleep_briefing(sleep: float) -> str:
 
 
 def lines(c: Checklist) -> list[str]:
-    """What counts first, then the context: the levels that aren't
-    scored, the ETF's row among them."""
+    """What counts first, one check a line, marks in one column; then the
+    context: the levels that aren't scored, the ETF's row among them."""
     width = max(len(c.symbol), len(c.etf or ""))
 
-    def row(symbol: str, items: list[Item], indent: str = "  ") -> str:
-        return f"{indent}{symbol:<{width}}  " + "   ".join(_item_text(i, c.direction) for i in items)
+    def row(symbol: str, items: list[Item]) -> str:
+        return f"    {symbol:<{width}}  " + "   ".join(_item_text(i, c.direction) for i in items)
 
-    scored = [i for i in c.items if i.scored]
-    out = [f"{_BOLD}CHECK {c.symbol} {c.direction}  {c.score}{_RESET}   {_sleep_text(c.sleep)}"]
-    if scored:
-        out.append(row(c.symbol, scored))
-    if c.move_items:
-        out.append(f"  {_BOLD}IN PLAY{_RESET}  " + "   ".join(_move_text(i) for i in c.move_items))
-    out.append(f"  {_BOLD}LIQUIDITY{_RESET}  {_liquidity_text(c.liquidity)}")
-    out.append(f"  {_BOLD}ENTRY TIME{_RESET}  {_entry_text(c.at)}")
+    out = [f"{_BOLD}CHECK {c.symbol} {c.direction}  {c.score}{_RESET}", _sleep_check(c.sleep)]
+    out += [_level_check(i, c.direction) for i in c.items if i.scored]
+    out += [_move_check(i) for i in c.move_items]
+    out += _liquidity_checks(c.liquidity)
+    out.append(_entry_check(c.at))
     context = [i for i in c.items if not i.scored]
     out.append(f"  {_GREY}not scored:{_RESET}")
     if context:
-        out.append(row(c.symbol, context, "    "))
+        out.append(row(c.symbol, context))
     if c.etf_items:
-        out.append(row(c.etf or "", c.etf_items, "    "))
+        out.append(row(c.etf or "", c.etf_items))
     elif c.etf_problem:
         out.append(f"    {_RED}{c.etf_problem}{_RESET}")
     return out

@@ -69,16 +69,16 @@ def test_score_over_ticker_and_etf() -> None:
     out = tm.lines(c)
     check("the score up top", "0/0" in out[0], True)
     check("a long: no level row, the rules, then the context",
-          [x.strip().split()[0] for x in _plain(out)[1:]],
-          ["IN", "LIQUIDITY", "ENTRY", "not", "NVDA", "SMH"])
+          [x.split()[1] if x[0] in "✓✗~-" else x.split()[0] for x in _plain(out)[1:]],
+          ["SLEEP", "RVOL", "FROM", "LIQUIDITY", "ENTRY", "not", "NVDA", "SMH"])
     check("unscored: no mark, no color", "· below AVWAP 100.50" in out[-1], True)
     check("either side", "· above AVWAP 108.00" in out[-2], True)
 
 
 def test_short_words_say_where_the_price_is() -> None:
     snap = tm.Snapshot("ANT", 90.0, avwap=92.0, closes=FLAT)
-    line = tm.lines(tm.build("short", snap))[1]
-    check("a passing short reads 'below'", "✓ below AVWAP 92.00" in line, True)
+    line = _plain(tm.lines(tm.build("short", snap)))[2]
+    check("a passing short reads 'below'", line, "✓ AVWAP       below 92.00")
 
 
 def test_liquidity_scores_one_half_or_none() -> None:
@@ -98,9 +98,10 @@ def test_liquidity_scores_one_half_or_none() -> None:
     c = tm.build("short", snap)
     check("half a point, one more judged", (c.passed - tm.build("short", replace(snap, liquidity=None)).passed,
                                              c.judged), (0.5, 2))
-    line = next(x for x in tm.lines(c) if "LIQUIDITY" in x)
-    check("dollars thin, in red", "\033[31m✗ $10.0M a day" in line, True)
-    check("shares enough, in green", "\033[32m✓ 7.1M shares a day" in line, True)
+    liq = [x for x in tm.lines(c) if "LIQUIDITY" in x]
+    check("dollars thin, in red", (liq[0].startswith("\033[31m✗"), _plain(liq)[0]), (True, "✗ LIQUIDITY   $10.0M a day"))
+    check("shares enough, in green", (liq[1].startswith("\033[32m✓"), _plain(liq)[1]),
+          (True, "✓ LIQUIDITY   7.1M shares a day"))
     check("kept in the record", tm.record(c)["liquidity"], {"dollars": 10_000_000, "shares": 7_142_857, "points": 0.5})
     unknown = tm.build("short", replace(snap, liquidity=None))
     check("unknown: n/a, not judged", ("n/a" in next(x for x in tm.lines(unknown) if "LIQUIDITY" in x), unknown.judged), (True, 1))
@@ -189,13 +190,15 @@ def test_correl_args() -> None:
 
 def test_sleep_scores_one_half_or_none() -> None:
     snap = tm.Snapshot("NVDA", 110.0, avwap=108.0, closes=FLAT)
-    for sleep, score, mark in ((7.0, "1/1", "\033[32m✓ slept 7"), (6.5, "0.5/1", "\033[33m~ slept 6.5"),
-                               (6.0, "0.5/1", "\033[33m~ slept 6"), (5.9, "0/1", "\033[31m✗ slept 5.9")):
+    for sleep, score, color, mark in ((7.0, "1/1", "\033[32m", "✓"), (6.5, "0.5/1", "\033[33m", "~"),
+                                      (6.0, "0.5/1", "\033[33m", "~"), (5.9, "0/1", "\033[31m", "✗")):
         c = tm.build("long", snap, sleep=sleep)
         check(f"{sleep}: score", c.score, score)
-        check(f"{sleep}: shown", mark in tm.lines(c)[0], True)
+        line = tm.lines(c)[1]
+        check(f"{sleep}: first under the score", (line.startswith(color), _plain([line])[0]),
+              (True, f"{mark} SLEEP       slept {sleep:g}"))
     c = tm.build("long", snap)
-    check("none: not judged", (c.score, "sleep n/a" in tm.lines(c)[0]), ("0/0", True))
+    check("none: not judged", (c.score, _plain(tm.lines(c))[1]), ("0/0", "- SLEEP       n/a"))
     check("kept in the record", tm.record(tm.build("long", snap, sleep=6.5))["sleep"], 6.5)
 
 
@@ -407,10 +410,11 @@ def test_warning_names_only_unmapped_and_not_etfs() -> None:
 def test_entry_time() -> None:
     snap = tm.Snapshot("NVDA", 110.0, 105.0, [100.0] * 199)
     base = tm.build("long", snap)
-    for at, points, mark in ((time(9, 40), -1, "✗ 09:40 ET, before 9:55"), (time(9, 55), 1, "✓ 09:55 ET"),
-                             (time(14, 0), 1, "✓ 14:00 ET"), (time(8, 0), None, "n/a"), (time(16, 0), None, "n/a")):
+    for at, points, mark in ((time(9, 40), -1, "✗ ENTRY TIME  09:40 ET, before 9:55"), (time(9, 55), 1, "✓ ENTRY TIME  09:55 ET"),
+                             (time(14, 0), 1, "✓ ENTRY TIME  14:00 ET"), (time(8, 0), None, "- ENTRY TIME  n/a"),
+                             (time(16, 0), None, "- ENTRY TIME  n/a")):
         c = tm.build("long", snap, at=at)
-        got = (c.entry_points, c.passed - base.passed, c.judged - base.judged, mark in next(x for x in tm.lines(c) if "ENTRY TIME" in x))
+        got = (c.entry_points, c.passed - base.passed, c.judged - base.judged, next(x for x in _plain(tm.lines(c)) if "ENTRY TIME" in x).startswith(mark))
         check(f"{at}", got, (points, points or 0, points is not None, True))
     check("early costs a point: -1/1", tm.build("long", snap, at=time(9, 31)).score, "-1/1")
     check("kept in the record", {k: tm.record(tm.build("long", snap, at=time(9, 40)))[k] for k in ("at", "entry_points")},
@@ -425,8 +429,8 @@ def test_avwap_scores_for_a_short_only_and_mas_never() -> None:
     check("short: AVWAP only", [i.scored for i in short], [True, False, False])
     check("still judged, for the record", _oks(long), [True, True, True])
     out = tm.lines(tm.build("short", snap))
-    check("a short's AVWAP first, marked", "\033[31m✗ above AVWAP 108.00" in out[1], True)
-    check("its MAs below, plain", ("· above 50MA" in out[-1], "50MA" in out[1]), (True, False))
+    check("a short's AVWAP after sleep, marked", _plain(out)[2], "✗ AVWAP       above 108.00")
+    check("its MAs below, plain", ("· above 50MA" in out[-1], "50MA" in out[2]), (True, False))
     check("under a 'not scored' line", "not scored" in out[-2], True)
     check("the record says what counted", tm.record(tm.build("short", snap))["scored"], ["avwap"])
     etf = tm.build("short", snap, "SMH", tm.Snapshot("SMH", 99.0, avwap=100.5, closes=FLAT)).etf_items
@@ -448,13 +452,13 @@ def test_in_play_for_a_long() -> None:
         check(label, [i.ok for i in c.move_items], oks)
         check(f"{label}: scored", (c.passed, c.judged), (oks.count(True), 2 - oks.count(None)))
     c = tm.build("long", tm.Snapshot("NVDA", **(base | {"rvol": 0.9, "price": 106.0})))
-    line = next(x for x in tm.lines(c) if "IN PLAY" in x)
-    check("RVOL line", "✗ RVOL 0.90, under 1.3: low-RVOL longs won 25%" in line, True)
-    check("open line", "✗ +6.0% from open: longs 5%+ above it won 2 of 22" in line, True)
+    out = _plain(tm.lines(c))
+    check("RVOL line", out[2], "✗ RVOL        0.90, under 1.3: low-RVOL longs won 25%")
+    check("open line", out[3], "✗ FROM OPEN   +6.0%: longs 5%+ above the open won 2 of 22")
     check("recorded", {k: tm.record(c)[k] for k in ("move_items", "rvol")},
           {"move_items": {"rvol": False, "open5": False}, "rvol": 0.9})
     short = tm.build("short", tm.Snapshot("NVDA", **base))
-    check("not for a short", (short.move_items, any("IN PLAY" in x for x in tm.lines(short))), ([], False))
+    check("not for a short", (short.move_items, any("RVOL" in x for x in tm.lines(short))), ([], False))
 
 
 def test_driver_reads_rvol_from_the_curve() -> None:
