@@ -90,18 +90,18 @@ def test_liquidity_scores_one_half_or_none() -> None:
     c = tm.build("short", snap)
     check("half a point, one more judged", (c.passed - tm.build("short", replace(snap, liquidity=None)).passed,
                                              c.judged), (0.5, 5))
-    line = tm.lines(c)[-1]
+    line = tm.lines(c)[-2]
     check("under its header", "LIQUIDITY" in line, True)
     check("dollars thin, in red", "\033[31m✗ $10.0M a day" in line, True)
     check("shares enough, in green", "\033[32m✓ 7.1M shares a day" in line, True)
     check("kept in the record", tm.record(c)["liquidity"], {"dollars": 10_000_000, "shares": 7_142_857, "points": 0.5})
     unknown = tm.build("short", replace(snap, liquidity=None))
-    check("unknown: n/a, not judged", ("n/a" in tm.lines(unknown)[-1], unknown.judged), (True, 4))
+    check("unknown: n/a, not judged", ("n/a" in tm.lines(unknown)[-2], unknown.judged), (True, 4))
 
 
 def test_no_etf_says_so() -> None:
     c = tm.build("long", tm.Snapshot("ANT", 1.0), etf_problem="no ETF for ANT -- 'etf ANT ETF' to set one")
-    check("the problem shown", "no ETF for ANT" in tm.lines(c)[-2], True)
+    check("the problem shown", "no ETF for ANT" in tm.lines(c)[-3], True)
 
 
 def test_universe_etf_column() -> None:
@@ -198,7 +198,7 @@ def test_the_session_opens_with_last_nights_sleep() -> None:
     for sleep, color, words in ((7.5, "\033[32m", "rested"), (6.5, "\033[33m", "a bit short"),
                                 (6.0, "\033[33m", "a bit short"), (5.5, "\033[31m", "under 6")):
         line = tm.sleep_briefing(sleep)
-        check(f"{sleep}", (line.startswith(color), f"Slept {sleep:g} -- {words}" in line), (True, True))
+        check(f"{sleep}", (line.startswith("\033[1m" + color), f"Slept {sleep:g} -- {words}" in line), (True, True))
 
     import contextlib
     import io
@@ -327,8 +327,14 @@ def _scanner():
     return NS(levels=levels, indicators=ind)
 
 
+def _untimed(c: tm.Checklist) -> tm.Checklist:
+    """The driver's checklist without the wall clock's entry-time item."""
+    assert c.at is not None, "the driver stamps the entry's minute"
+    return replace(c, at=None)
+
+
 def test_driver_judges_both_from_the_scanner() -> None:
-    c = asyncio.run(_driver({"NVDA": "SMH"}).checklist(_scanner(), "NVDA", "long"))
+    c = _untimed(asyncio.run(_driver({"NVDA": "SMH"}).checklist(_scanner(), "NVDA", "long")))
     check("4/8, and liquid: 5/9", (c.etf, c.passed, c.judged), ("SMH", 5, 9))
     check("the price kept for the record", c.price, 110.0)
 
@@ -336,7 +342,7 @@ def test_driver_judges_both_from_the_scanner() -> None:
 def test_driver_adds_the_sessions_sleep() -> None:
     d = _driver({"NVDA": "SMH"})
     d.sleep = 6.5
-    c = asyncio.run(d.checklist(_scanner(), "NVDA", "long"))
+    c = _untimed(asyncio.run(d.checklist(_scanner(), "NVDA", "long")))
     check("4 + half for sleep + 1 liquid: 5.5/10", c.score, "5.5/10")
 
 
@@ -369,13 +375,13 @@ def test_console_shows_the_warnings_under_the_checklist() -> None:
 
 
 def test_driver_without_an_etf_judges_alone() -> None:
-    c = asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long"))
+    c = _untimed(asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long")))
     check("4/4, and liquid", (c.passed, c.judged), (5, 5))
     check("and says why", "etf NVDA ETF" in c.etf_problem, True)
 
 
 def test_an_etf_mapped_to_itself_is_judged_alone() -> None:
-    c = asyncio.run(_driver({"SMH": "SMH"}).checklist(_scanner(), "SMH", "short"))
+    c = _untimed(asyncio.run(_driver({"SMH": "SMH"}).checklist(_scanner(), "SMH", "short")))
     check("4/4 and liquid, no complaint", (c.passed, c.judged, c.etf_problem), (5, 5, ""))
 
 
@@ -385,6 +391,21 @@ def test_warning_names_only_unmapped_and_not_etfs() -> None:
     check("names ANT and FRVO", "ANT, FRVO" in w, True)
     check("not NVDA or SMH", ("NVDA" in w, "SMH," in w), (False, False))
     check("nothing to say", d.etf_warning(["NVDA"]), None)
+
+
+def test_entry_time() -> None:
+    from datetime import time
+    snap = tm.Snapshot("NVDA", 110.0, 100.0, 105.0, [100.0] * 199)
+    base = tm.build("long", snap)
+    for at, points, mark in ((time(9, 40), -1, "✗ 09:40 ET, before 9:55"), (time(9, 55), 1, "✓ 09:55 ET"),
+                             (time(14, 0), 1, "✓ 14:00 ET"), (time(8, 0), None, "n/a"), (time(16, 0), None, "n/a")):
+        c = tm.build("long", snap, at=at)
+        got = (c.entry_points, c.passed - base.passed, c.judged - base.judged, mark in tm.lines(c)[-1])
+        check(f"{at}", got, (points, points or 0, points is not None, True))
+    check("early costs a point: 3/5", tm.build("long", snap, at=time(9, 31)).score, "3/5")
+    check("kept in the record", {k: tm.record(tm.build("long", snap, at=time(9, 40)))[k] for k in ("at", "entry_points")},
+          {"at": "09:40", "entry_points": -1.0})
+
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
@@ -399,3 +420,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

@@ -391,6 +391,16 @@ def test_day_warnings() -> None:
           "✗ XE already lost long today: −0.50R open from 10:20")
 
 
+def test_early_entry_warning_in_bold() -> None:
+    """Before 9:55 ET a bold line leads, with or without a losing day."""
+    from astor.core.day_warnings import warnings
+
+    early = warnings([], [], "NVDA", "long", OPEN.replace(minute=40))
+    check("09:40: one bold line", (len(early), early[0].startswith("\033[1m"),
+                                   "09:40 ET, before 9:55 (6:55 PT)" in early[0]), (1, True, True))
+    check("09:55: none", warnings([], [], "NVDA", "long", OPEN.replace(minute=55)), [])
+    check("pre-market: none", warnings([], [], "NVDA", "long", OPEN.replace(hour=8)), [])
+
 def test_reentry_signal_under_warning_2() -> None:
     """KRMN out at 40.00: the signal is a close over 40.00 + 0.25 x the
     day's range; 5%+ the trade's way on the day is flagged -- re-entries

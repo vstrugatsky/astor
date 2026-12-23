@@ -19,6 +19,10 @@ the lines say so. Trades held from an earlier day aren't today's.
 
 Shown, never enforced, like the checklist.
 
+Above them, in bold, the minute: an entry before 9:55 ET. The year's
+entries in the first 25 minutes won 31% and lost 27R, and only 3 of 80
+made 2R (2026-12-23) -- the checklist's ENTRY TIME item, said louder.
+
 Under warning 2, the re-entry signal, from the year's losing first trades
 re-entered on a rule (2026-12-22): a close back past the exit by a
 quarter of the day's range so far -- ADR(1), capped at 10% of the low,
@@ -35,6 +39,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
+from astor.core.checklist import EARLY_UNTIL, OPEN
 from astor.core.trade_log import Lot, Trade, trading_day
 
 AFTERNOON = time(15, 0)  # 12:00 PT: no direction warning from here
@@ -44,7 +49,7 @@ REENTRY_AT, REENTRY_NEAR = 0.25, 0.20  # x the day's range past the exit
 CHASED_PCT = 5.0  # this far the trade's way on the day, a re-entry lost
 REENTRY_UNTIL = time(15, 0)
 
-_RED, _GREY, _YELLOW, _RESET = "\033[31m", "\033[90m", "\033[33m", "\033[0m"
+_RED, _GREY, _YELLOW, _BOLD, _RESET = "\033[31m", "\033[90m", "\033[33m", "\033[1m", "\033[0m"
 
 
 @dataclass(frozen=True)
@@ -113,6 +118,9 @@ def warnings(
     warning 2."""
     mine = [x for x in rs if x.direction == direction]
     out = []
+    if OPEN <= now.time() < EARLY_UNTIL:
+        out.append(f"{_BOLD}{_RED}✗ {now:%H:%M} ET, before 9:55 (6:55 PT): entries in the first 25 minutes"
+                   f" won 31% and lost 27R this year; 3 of 80 made 2R. Wait for 9:55?{_RESET}")
     total = sum(x.r for x in mine)
     if mine and total < 0 and MORNING_FROM <= now.time() < AFTERNOON:
         parts = ", ".join(f"{x.symbol} {_r(x.r)}{' open' if x.open else ''}" for x in mine)

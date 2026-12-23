@@ -1852,15 +1852,16 @@ class LiveDriver:
         snap = await self._tm_snapshot(scanner, symbol)
         if snap is None or snap.price is None:
             return f"IBKR has no price for {symbol} -- no checklist."
+        at = datetime.now(ET).time()
         etf = self.etfs.get(symbol)
         if etf is None:
-            return tm.build(direction, snap, etf_problem=f"no ETF for {symbol} -- 'etf {symbol} ETF' to set one", sleep=self.sleep)
+            return tm.build(direction, snap, etf_problem=f"no ETF for {symbol} -- 'etf {symbol} ETF' to set one", sleep=self.sleep, at=at)
         if etf == symbol:
-            return tm.build(direction, snap, sleep=self.sleep)
+            return tm.build(direction, snap, sleep=self.sleep, at=at)
         etf_snap = await self._tm_snapshot(scanner, etf)
         if etf_snap is None or etf_snap.price is None:
-            return tm.build(direction, snap, etf, etf_problem=f"no data for {etf} -- judged {symbol} alone", sleep=self.sleep)
-        return tm.build(direction, snap, etf, etf_snap, sleep=self.sleep)
+            return tm.build(direction, snap, etf, etf_problem=f"no data for {etf} -- judged {symbol} alone", sleep=self.sleep, at=at)
+        return tm.build(direction, snap, etf, etf_snap, sleep=self.sleep, at=at)
 
     async def day_warnings(self, scanner: Scanner, store: TriggerStore, symbol: str, direction: str) -> list[str]:
         """Trader's Mate part two (astor.core.day_warnings): the day's

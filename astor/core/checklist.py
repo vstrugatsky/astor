@@ -30,6 +30,12 @@ it, so IBKR's figure is raised to match the backtest's. Shares come from
 the dollar figure over the average close -- the daily bars astor keeps
 carry no share volume. Without daily bars it isn't judged.
 
+The minute of the entry is one more, and it can cost a point: before
+9:55 ET counts -1, from 9:55 to the close +1. The year's entries in the
+first 25 minutes won 31% and lost 27R, both halves of the year, and only
+3 of 80 made 2R; from 9:55 came the runners (2026-12-23). Outside the
+regular session it isn't judged -- the backtest had no entries there.
+
 The ticker -> ETF map is a second column in universe.txt ("NVDA SMH"). A
 line without one is fine, and warm-cache reads the ETF as one more symbol
 to warm, so its daily closes are cached for the MAs.
@@ -40,6 +46,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import time
 from pathlib import Path
 
 MAS = (50, 200)
@@ -47,6 +54,7 @@ SLEEP_PASS, SLEEP_FAIL = 7.0, 6.0  # from SLEEP_PASS up passes, under SLEEP_FAIL
 LIQUID_DOLLARS, LIQUID_SHARES = 30e6, 1e6  # a day, over each passes
 IBKR_VOLUME = 0.8  # IBKR's daily volume against the consolidated tape's
 LIQUIDITY_SESSIONS = 14  # astor.drivers.replay's ADR_SESSIONS, which ADV uses
+OPEN, EARLY_UNTIL, CLOSE = time(9, 30), time(9, 55), time(16, 0)  # ET; entries before EARLY_UNTIL lost
 
 
 @dataclass(frozen=True)
@@ -104,6 +112,7 @@ class Checklist:
     price: float | None = None  # the ticker's, as judged
     sleep: float | None = None  # last night's, None when not given
     liquidity: Liquidity | None = None  # the ticker's; None when not known
+    at: time | None = None  # the entry's minute, ET; None when not given
 
     @property
     def all_items(self) -> list[Item]:
@@ -114,15 +123,21 @@ class Checklist:
         return sleep_points(self.sleep)
 
     @property
+    def entry_points(self) -> float | None:
+        return entry_points(self.at)
+
+    @property
     def passed(self) -> float:
         liquid = self.liquidity.points if self.liquidity is not None else 0
-        return sum(1 for i in self.all_items if i.ok) + (self.sleep_points or 0) + liquid
+        return (sum(1 for i in self.all_items if i.ok) + (self.sleep_points or 0) + liquid
+                + (self.entry_points or 0))
 
     @property
     def judged(self) -> int:
         return (
             sum(1 for i in self.all_items if i.ok is not None)
             + (self.sleep is not None) + (self.liquidity is not None)
+            + (self.entry_points is not None)
         )
 
     @property
@@ -134,6 +149,13 @@ def sleep_points(sleep: float | None) -> float | None:
     if sleep is None:
         return None
     return 1.0 if sleep >= SLEEP_PASS else 0.0 if sleep < SLEEP_FAIL else 0.5
+
+
+def entry_points(at: time | None) -> float | None:
+    """-1 before 9:55 ET, +1 from then to the close, None outside it."""
+    if at is None or not OPEN <= at < CLOSE:
+        return None
+    return -1.0 if at < EARLY_UNTIL else 1.0
 
 
 def moving_average(closes: Sequence[float], n: int, price: float) -> float | None:
@@ -163,12 +185,12 @@ def evaluate(snap: Snapshot, direction: str) -> list[Item]:
 
 def build(
     direction: str, snap: Snapshot, etf: str | None = None, etf_snap: Snapshot | None = None,
-    etf_problem: str = "", sleep: float | None = None,
+    etf_problem: str = "", sleep: float | None = None, at: time | None = None,
 ) -> Checklist:
     return Checklist(
         snap.symbol, direction, evaluate(snap, direction), etf,
         evaluate(etf_snap, direction) if etf_snap is not None else [], etf_problem, snap.price,
-        sleep, snap.liquidity,
+        sleep, snap.liquidity, at,
     )
 
 
@@ -222,16 +244,26 @@ def _liquidity_text(liq: Liquidity | None) -> str:
             + part(liq.shares > LIQUID_SHARES, f"{_volume(liq.shares)} shares a day"))
 
 
+def _entry_text(at: time | None) -> str:
+    points = entry_points(at)
+    if points is None:
+        return f"{_GREY}- n/a: outside 9:30-16:00 ET{_RESET}"
+    if points < 0:
+        return (f"{_RED}✗ {at:%H:%M} ET, before 9:55: the first 25 minutes won 31% and lost 27R"
+                f" this year (-1){_RESET}")
+    return f"{_GREEN}✓ {at:%H:%M} ET, from 9:55 on{_RESET}"
+
+
 def sleep_briefing(sleep: float) -> str:
     """The session's first word on last night's sleep. The year's trades
     (2026-12-20 backtest): 39% won on 6 or more, 16% on 4 or less."""
     points = sleep_points(sleep)
     if points == 1.0:
-        return f"{_GREEN}Slept {sleep:g} -- rested. Trade the plan: on 6 or more your trades won 39%.{_RESET}"
+        return f"{_BOLD}{_GREEN}Slept {sleep:g} -- rested. Trade the plan: on 6 or more your trades won 39%.{_RESET}"
     if points == 0.5:
-        return (f"{_YELLOW}Slept {sleep:g} -- a bit short. Take only the clean setups"
+        return (f"{_BOLD}{_YELLOW}Slept {sleep:g} -- a bit short. Take only the clean setups"
                 f" and mind the day's red lines.{_RESET}")
-    return (f"{_RED}Slept {sleep:g} -- under 6. Short nights cost you: on 4 or less your trades"
+    return (f"{_BOLD}{_RED}Slept {sleep:g} -- under 6. Short nights cost you: on 4 or less your trades"
             f" won 16%, against 39% on 6 or more. Size down, trade less, or sit the morning out.{_RESET}")
 
 
@@ -246,6 +278,7 @@ def lines(c: Checklist) -> list[str]:
     elif c.etf_problem:
         out.append(f"  {_RED}{c.etf_problem}{_RESET}")
     out.append(f"  {_BOLD}LIQUIDITY{_RESET}  {_liquidity_text(c.liquidity)}")
+    out.append(f"  {_BOLD}ENTRY TIME{_RESET}  {_entry_text(c.at)}")
     return out
 
 
@@ -261,6 +294,8 @@ def record(c: Checklist) -> dict:
             "dollars": round(c.liquidity.dollars), "shares": round(c.liquidity.shares),
             "points": c.liquidity.points,
         },
+        "at": c.at.strftime("%H:%M") if c.at is not None else None,
+        "entry_points": c.entry_points,
         "items": {i.name: i.ok for i in c.items},
         "etf_items": {i.name: i.ok for i in c.etf_items},
         "levels": {i.name: i.level for i in c.items},
