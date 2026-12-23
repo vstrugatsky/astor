@@ -6,14 +6,16 @@ checklist puts them in front of every entry -- shown above buy/sell's
 ETF it trades with. Where the price is against three levels, a short's
 reversed:
 
-    1. above AVWAP -- scored for a short only
+    1. above AVWAP -- scored for a short only, the ticker's only
     2. above the 50-day moving average -- shown, never scored
     3. above the 200-day moving average -- shown, never scored
 
 The year's trades, re-tested 2026-12-23: longs above each of the three
 won less often than longs below (above the 200MA 25%, below it 42%), so
 for a long they're context, not points; a short below AVWAP won 72%,
-above it 33% -- 42 shorts, few, but the one item that held. "Up from
+above it 33% -- 42 shorts, few, but the one item that held. The ETF's
+AVWAP isn't scored either way: its edge reversed in November 2026, noise
+(2026-12-20). "Up from
 the open" was a fourth until then: longs above the open won 27%, below
 it 35%, in both halves.
 
@@ -186,7 +188,8 @@ def moving_average(closes: Sequence[float], n: int, price: float) -> float | Non
     return (sum(prior) + price) / n
 
 
-def evaluate(snap: Snapshot, direction: str) -> list[Item]:
+def evaluate(snap: Snapshot, direction: str, etf: bool = False) -> list[Item]:
+    """The three levels; `etf`: the ETF's row, none of it scored."""
     long = direction == "long"
 
     def judge(name: str, level: float | None, scored: bool) -> Item:
@@ -195,7 +198,7 @@ def evaluate(snap: Snapshot, direction: str) -> list[Item]:
         # Level with it is not past it: neither up nor down.
         return Item(name, snap.price > level if long else snap.price < level, level, scored)
 
-    items = [judge("avwap", snap.avwap, not long)]
+    items = [judge("avwap", snap.avwap, not long and not etf)]
     for n in MAS:
         ma = moving_average(snap.closes, n, snap.price) if snap.price is not None else None
         items.append(judge(f"{n}ma", ma, False))
@@ -223,7 +226,7 @@ def build(
 ) -> Checklist:
     return Checklist(
         snap.symbol, direction, evaluate(snap, direction), etf,
-        evaluate(etf_snap, direction) if etf_snap is not None else [], etf_problem, snap.price,
+        evaluate(etf_snap, direction, etf=True) if etf_snap is not None else [], etf_problem, snap.price,
         sleep, snap.liquidity, at, in_play(snap) if direction == "long" else [],
     )
 

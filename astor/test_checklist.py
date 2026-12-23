@@ -422,6 +422,8 @@ def test_avwap_scores_for_a_short_only_and_mas_never() -> None:
     check("a short's AVWAP marked", "\033[31m✗ above AVWAP 108.00" in line, True)
     check("its MAs shown plain", "· above 50MA" in line, True)
     check("the record says what counted", tm.record(tm.build("short", snap))["scored"], ["avwap"])
+    etf = tm.build("short", snap, "SMH", tm.Snapshot("SMH", 99.0, avwap=100.5, closes=FLAT)).etf_items
+    check("the ETF's AVWAP: shown, not scored", ([i.scored for i in etf], etf[0].ok), ([False, False, False], True))
 
 
 def test_in_play_for_a_long() -> None:
