@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime, time
 from types import SimpleNamespace as NS
 
 from astor.core import checklist as tm
+from astor.core.types import VolumeCurve
 
 
 def check(label: str, got, want) -> None:
@@ -51,19 +53,19 @@ def test_before_the_open_and_a_short_history_are_na() -> None:
     items = tm.evaluate(snap, "long")
     check("avwap, 200ma n/a; 50ma judged", _oks(items), [None, True, None])
     c = tm.build("long", snap)
-    check("score counts what was judged", (c.passed, c.judged), (1, 1))
+    check("a long's MAs aren't scored, nor n/a in play", (c.passed, c.judged), (0, 0))
 
 
 def test_score_over_ticker_and_etf() -> None:
     nvda = tm.Snapshot("NVDA", 110.0, avwap=108.0, closes=FLAT)
     smh = tm.Snapshot("SMH", 99.0, avwap=100.5, closes=FLAT)
     c = tm.build("long", nvda, "SMH", smh)
-    check("3 + 0 of 6", (c.passed, c.judged), (3, 6))
+    check("a long's AVWAP and MAs: shown, not scored", (c.passed, c.judged), (0, 0))
     out = tm.lines(c)
-    check("the score up top", "3/6" in out[0], True)
+    check("the score up top", "0/0" in out[0], True)
     check("a line per symbol", (out[1].strip().startswith("NVDA"), out[2].strip().startswith("SMH")), (True, True))
-    check("failing items in red", "\033[31m✗ below AVWAP" in out[2], True)
-    check("passing in green", "\033[32m✓ above AVWAP" in out[1], True)
+    check("unscored: no mark, no color", "· below AVWAP 100.50" in out[2], True)
+    check("either side", "· above AVWAP 108.00" in out[1], True)
 
 
 def test_short_words_say_where_the_price_is() -> None:
@@ -88,19 +90,19 @@ def test_liquidity_scores_one_half_or_none() -> None:
                        liquidity=tm.liquidity(8e6, [1.4] * 14))
     c = tm.build("short", snap)
     check("half a point, one more judged", (c.passed - tm.build("short", replace(snap, liquidity=None)).passed,
-                                             c.judged), (0.5, 4))
+                                             c.judged), (0.5, 2))
     line = tm.lines(c)[-2]
     check("under its header", "LIQUIDITY" in line, True)
     check("dollars thin, in red", "\033[31m✗ $10.0M a day" in line, True)
     check("shares enough, in green", "\033[32m✓ 7.1M shares a day" in line, True)
     check("kept in the record", tm.record(c)["liquidity"], {"dollars": 10_000_000, "shares": 7_142_857, "points": 0.5})
     unknown = tm.build("short", replace(snap, liquidity=None))
-    check("unknown: n/a, not judged", ("n/a" in tm.lines(unknown)[-2], unknown.judged), (True, 3))
+    check("unknown: n/a, not judged", ("n/a" in tm.lines(unknown)[-2], unknown.judged), (True, 1))
 
 
 def test_no_etf_says_so() -> None:
     c = tm.build("long", tm.Snapshot("ANT", 1.0), etf_problem="no ETF for ANT -- 'etf ANT ETF' to set one")
-    check("the problem shown", "no ETF for ANT" in tm.lines(c)[-3], True)
+    check("the problem shown", "no ETF for ANT" in tm.lines(c)[-4], True)
 
 
 def test_universe_etf_column() -> None:
@@ -181,13 +183,13 @@ def test_correl_args() -> None:
 
 def test_sleep_scores_one_half_or_none() -> None:
     snap = tm.Snapshot("NVDA", 110.0, avwap=108.0, closes=FLAT)
-    for sleep, score, mark in ((7.0, "4/4", "\033[32m✓ slept 7"), (6.5, "3.5/4", "\033[33m~ slept 6.5"),
-                               (6.0, "3.5/4", "\033[33m~ slept 6"), (5.9, "3/4", "\033[31m✗ slept 5.9")):
+    for sleep, score, mark in ((7.0, "1/1", "\033[32m✓ slept 7"), (6.5, "0.5/1", "\033[33m~ slept 6.5"),
+                               (6.0, "0.5/1", "\033[33m~ slept 6"), (5.9, "0/1", "\033[31m✗ slept 5.9")):
         c = tm.build("long", snap, sleep=sleep)
         check(f"{sleep}: score", c.score, score)
         check(f"{sleep}: shown", mark in tm.lines(c)[0], True)
     c = tm.build("long", snap)
-    check("none: not judged", (c.score, "sleep n/a" in tm.lines(c)[0]), ("3/3", True))
+    check("none: not judged", (c.score, "sleep n/a" in tm.lines(c)[0]), ("0/0", True))
     check("kept in the record", tm.record(tm.build("long", snap, sleep=6.5))["sleep"], 6.5)
 
 
@@ -320,10 +322,14 @@ def _driver(etfs: dict[str, str]):
 def _scanner():
     levels = {s: NS(closes=tuple(FLAT), prev_close=100.0, adv=4e9) for s in ("NVDA", "SMH")}
     ind = {
-        "NVDA": NS(last_close=110.0, session_open=105.0, avwap=108.0, session_high=111.0, session_low=104.0),
-        "SMH": NS(last_close=99.0, session_open=101.0, avwap=100.5, session_high=102.0, session_low=98.5),
+        "NVDA": NS(last_close=110.0, session_open=105.0, avwap=108.0, session_high=111.0, session_low=104.0,
+                   cum_volume=2e6, last_bar_start=datetime(2026, 12, 23, 10, 0)),
+        "SMH": NS(last_close=99.0, session_open=101.0, avwap=100.5, session_high=102.0, session_low=98.5,
+                  cum_volume=1e6, last_bar_start=datetime(2026, 12, 23, 10, 0)),
     }
-    return NS(levels=levels, indicators=ind)
+    # NVDA at twice its usual volume by 10:00; SMH without a curve: RVOL n/a
+    curves = {"NVDA": VolumeCurve("NVDA", 20, {time(10, 0): 1e6})}
+    return NS(levels=levels, indicators=ind, curves=curves)
 
 
 def _untimed(c: tm.Checklist) -> tm.Checklist:
@@ -334,7 +340,7 @@ def _untimed(c: tm.Checklist) -> tm.Checklist:
 
 def test_driver_judges_both_from_the_scanner() -> None:
     c = _untimed(asyncio.run(_driver({"NVDA": "SMH"}).checklist(_scanner(), "NVDA", "long")))
-    check("3/6, and liquid: 4/7", (c.etf, c.passed, c.judged), ("SMH", 4, 7))
+    check("in play 2 of 2, and liquid: 3/3", (c.etf, c.passed, c.judged), ("SMH", 3, 3))
     check("the price kept for the record", c.price, 110.0)
 
 
@@ -342,7 +348,7 @@ def test_driver_adds_the_sessions_sleep() -> None:
     d = _driver({"NVDA": "SMH"})
     d.sleep = 6.5
     c = _untimed(asyncio.run(d.checklist(_scanner(), "NVDA", "long")))
-    check("3 + half for sleep + 1 liquid: 4.5/8", c.score, "4.5/8")
+    check("3 + half for sleep: 3.5/4", c.score, "3.5/4")
 
 
 def test_console_shows_the_warnings_under_the_checklist() -> None:
@@ -375,13 +381,13 @@ def test_console_shows_the_warnings_under_the_checklist() -> None:
 
 def test_driver_without_an_etf_judges_alone() -> None:
     c = _untimed(asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long")))
-    check("3/3, and liquid", (c.passed, c.judged), (4, 4))
+    check("in play 2 of 2, and liquid", (c.passed, c.judged), (3, 3))
     check("and says why", "etf NVDA ETF" in c.etf_problem, True)
 
 
 def test_an_etf_mapped_to_itself_is_judged_alone() -> None:
     c = _untimed(asyncio.run(_driver({"SMH": "SMH"}).checklist(_scanner(), "SMH", "short")))
-    check("3/3 and liquid, no complaint", (c.passed, c.judged, c.etf_problem), (4, 4, ""))
+    check("a short's AVWAP, and liquid, no complaint", (c.passed, c.judged, c.etf_problem), (2, 2, ""))
 
 
 def test_warning_names_only_unmapped_and_not_etfs() -> None:
@@ -393,7 +399,6 @@ def test_warning_names_only_unmapped_and_not_etfs() -> None:
 
 
 def test_entry_time() -> None:
-    from datetime import time
     snap = tm.Snapshot("NVDA", 110.0, 105.0, [100.0] * 199)
     base = tm.build("long", snap)
     for at, points, mark in ((time(9, 40), -1, "✗ 09:40 ET, before 9:55"), (time(9, 55), 1, "✓ 09:55 ET"),
@@ -401,10 +406,53 @@ def test_entry_time() -> None:
         c = tm.build("long", snap, at=at)
         got = (c.entry_points, c.passed - base.passed, c.judged - base.judged, mark in tm.lines(c)[-1])
         check(f"{at}", got, (points, points or 0, points is not None, True))
-    check("early costs a point: 2/4", tm.build("long", snap, at=time(9, 31)).score, "2/4")
+    check("early costs a point: -1/1", tm.build("long", snap, at=time(9, 31)).score, "-1/1")
     check("kept in the record", {k: tm.record(tm.build("long", snap, at=time(9, 40)))[k] for k in ("at", "entry_points")},
           {"at": "09:40", "entry_points": -1.0})
 
+
+
+def test_avwap_scores_for_a_short_only_and_mas_never() -> None:
+    snap = tm.Snapshot("NVDA", 110.0, avwap=108.0, closes=FLAT)
+    long, short = tm.evaluate(snap, "long"), tm.evaluate(snap, "short")
+    check("long: nothing scored", [i.scored for i in long], [False, False, False])
+    check("short: AVWAP only", [i.scored for i in short], [True, False, False])
+    check("still judged, for the record", _oks(long), [True, True, True])
+    line = tm.lines(tm.build("short", snap))[1]
+    check("a short's AVWAP marked", "\033[31m✗ above AVWAP 108.00" in line, True)
+    check("its MAs shown plain", "· above 50MA" in line, True)
+    check("the record says what counted", tm.record(tm.build("short", snap))["scored"], ["avwap"])
+
+
+def test_in_play_for_a_long() -> None:
+    """RVOL at the AVT floor for the ADV; under 5% above the open. A long's
+    only, the ticker's only."""
+    base = dict(price=104.0, session_open=100.0, rvol=1.3, rvol_floor=1.3)
+    for label, kw, oks in (
+        ("at the floor, +4%: both", {}, [True, True]),
+        ("under the floor", {"rvol": 1.29}, [False, True]),
+        ("+5.0%: extended", {"price": 105.0}, [True, False]),
+        ("below the open passes", {"price": 97.0}, [True, True]),
+        ("before the open: n/a", {"session_open": None, "rvol": None}, [None, None]),
+    ):
+        c = tm.build("long", tm.Snapshot("NVDA", **(base | kw)))
+        check(label, [i.ok for i in c.move_items], oks)
+        check(f"{label}: scored", (c.passed, c.judged), (oks.count(True), 2 - oks.count(None)))
+    c = tm.build("long", tm.Snapshot("NVDA", **(base | {"rvol": 0.9, "price": 106.0})))
+    line = next(x for x in tm.lines(c) if "IN PLAY" in x)
+    check("RVOL line", "✗ RVOL 0.90, under 1.3: low-RVOL longs won 25%" in line, True)
+    check("open line", "✗ +6.0% from open: longs 5%+ above it won 2 of 22" in line, True)
+    check("recorded", {k: tm.record(c)[k] for k in ("move_items", "rvol")},
+          {"move_items": {"rvol": False, "open5": False}, "rvol": 0.9})
+    short = tm.build("short", tm.Snapshot("NVDA", **base))
+    check("not for a short", (short.move_items, any("IN PLAY" in x for x in tm.lines(short))), ([], False))
+
+
+def test_driver_reads_rvol_from_the_curve() -> None:
+    c = _untimed(asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long")))
+    rvol, open5 = c.move_items
+    check("2x by 10:00, ADV $4B: floor 1.3", (rvol.value, rvol.level, rvol.ok), (2.0, 1.3, True))
+    check("110 on a 105 open: +4.8%", (round(open5.value, 1), open5.ok), (4.8, True))
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

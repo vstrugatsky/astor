@@ -37,6 +37,7 @@ from astor.core import checklist as tm
 from astor.core import day_warnings as dw
 from astor.core.commissions import shares_for_risk, trade_risk
 from astor.core.exit_plan import ExitPlan, allocate
+from astor.core.grading import rvol_threshold
 from astor.core.indicators import SessionIndicators, compute_rvol
 from astor.core.order_entry import (
     ACCOUNT_SUFFIX,
@@ -81,6 +82,7 @@ from astor.core.types import (
     SetupAlert,
     TouchAlert,
     Trigger,
+    VolumeCurve,
 )
 from astor.drivers import console_io
 from astor.drivers.ibnum import float_bars, num, num0, o_aux, o_lmt, o_qty
@@ -147,6 +149,7 @@ BREAKEVEN_MARGIN_PCT = 0.05
 # -- an ETF, mostly -- is reused: one request, then a minute of instant
 # checks, without taking one of the live-bar slots.
 SNAPSHOT_TTL_SECONDS = 60.0
+CURVE_TIMEOUT = 4.0  # seconds; an unwarmed symbol's curve is 20 sessions of bars
 
 # Notifications bypass auto_grade entirely (2026-09-02, "for now" -- not a
 # permanent call) and use a flat time cutoff instead. grade_trigger
@@ -1806,7 +1809,7 @@ class LiveDriver:
         levels = scanner.levels.get(symbol)
         if levels is not None and (symbol in self._subs or symbol in self._pending):
             ind = scanner.indicators.get(symbol)
-            return self._snap(symbol, levels, ind)
+            return self._snap(symbol, levels, ind, scanner.curves.get(symbol))
         cached = self._snapshots.get(symbol)
         now = asyncio.get_running_loop().time()
         if cached is not None and now - cached[0] < SNAPSHOT_TTL_SECONDS:
@@ -1815,6 +1818,7 @@ class LiveDriver:
         if symbol not in contracts:
             return None
         levels = (await self._ref.fetch_levels([symbol])).get(symbol)
+        curve = await self._curve(symbol)
         ind = None
         open_dt = datetime.combine(self.session, RTH_OPEN, tzinfo=ET)
         elapsed = int((datetime.now(ET) - open_dt).total_seconds())
@@ -1831,21 +1835,38 @@ class LiveDriver:
                     continue
                 ind = ind or SessionIndicators(symbol)
                 ind.update(ev)
-        snap = self._snap(symbol, levels, ind)
+        snap = self._snap(symbol, levels, ind, curve)
         self._snapshots[symbol] = (now, snap)
         return snap
 
+    async def _curve(self, symbol: str) -> VolumeCurve | None:
+        """An off-watchlist symbol's volume curve for the checklist's RVOL:
+        warm-cache keeps the universe's cached, but one never warmed means
+        20 sessions of 1-min bars -- past CURVE_TIMEOUT, RVOL is n/a."""
+        try:
+            got = await asyncio.wait_for(self._ref.fetch_volume_curve([symbol]), CURVE_TIMEOUT)
+        except Exception:  # the timeout included: n/a, not a failed checklist
+            logger.info("no volume curve for %s in time; the checklist's RVOL is n/a", symbol)
+            return None
+        return got.get(symbol)
+
     @staticmethod
-    def _snap(symbol: str, levels, ind: SessionIndicators | None) -> tm.Snapshot:
+    def _snap(symbol: str, levels, ind: SessionIndicators | None, curve: VolumeCurve | None = None) -> tm.Snapshot:
         price = ind.last_close if ind is not None and ind.last_close is not None else (
             levels.prev_close if levels is not None and levels.prev_close else None
         )
+        rvol = None
+        if ind is not None and ind.last_bar_start is not None and curve is not None:
+            rvol = compute_rvol(ind.cum_volume, ind.last_bar_start, curve)
         return tm.Snapshot(
             symbol, price,
             ind.avwap if ind is not None else None,
             levels.closes if levels is not None else (),
             tm.liquidity(levels.adv, levels.closes) if levels is not None else None,
             _avwap_inputs(ind)[1],
+            ind.session_open if ind is not None else None,
+            rvol,
+            rvol_threshold(levels.adv) if levels is not None and levels.adv else None,
         )
 
     async def checklist(self, scanner: Scanner, symbol: str, direction: str) -> tm.Checklist | str:

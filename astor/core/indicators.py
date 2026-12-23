@@ -45,6 +45,7 @@ class SessionIndicators:
     cum_volume: float = 0.0
     cum_vol_price: float = 0.0  # sum(volume * typical_price)
     first_bar_start: datetime | None = None
+    last_bar_start: datetime | None = None  # what cum_volume runs through
     session_open: float | None = None
     session_high: float | None = None
     session_low: float | None = None
@@ -85,6 +86,7 @@ class SessionIndicators:
         typical = (bar.high + bar.low + bar.close) / 3.0
         self.cum_volume += bar.volume
         self.cum_vol_price += bar.volume * typical
+        self.last_bar_start = bar.start
         if self.first_bar_start is None:
             self.first_bar_start = bar.start
             self.session_open = bar.open

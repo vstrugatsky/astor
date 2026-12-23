@@ -1,17 +1,28 @@
 """Trader's Mate, part one: the checklist run before an entry.
 
 The trader trades alone and enters on impulse, warning signs or not. The
-checklist puts three of them in front of every entry -- shown above
-buy/sell's `send?` and on demand with `check SYM l|s` -- for the ticker and
-for the ETF it trades with. A long wants each of them true; a short, each
+checklist puts them in front of every entry -- shown above buy/sell's
+`send?` and on demand with `check SYM l|s` -- for the ticker and for the
+ETF it trades with. Where the price is against three levels, a short's
 reversed:
 
-    1. above AVWAP
-    2. above the 50-day moving average
-    3. above the 200-day moving average
+    1. above AVWAP -- scored for a short only
+    2. above the 50-day moving average -- shown, never scored
+    3. above the 200-day moving average -- shown, never scored
 
-"Up from the open" was a fourth until 2026-12-23: the year's longs above
-the open won 27%, those below it 35%, in both halves.
+The year's trades, re-tested 2026-12-23: longs above each of the three
+won less often than longs below (above the 200MA 25%, below it 42%), so
+for a long they're context, not points; a short below AVWAP won 72%,
+above it 33% -- 42 shorts, few, but the one item that held. "Up from
+the open" was a fourth until then: longs above the open won 27%, below
+it 35%, in both halves.
+
+A long gets two more, the ticker's alone, under IN PLAY:
+
+    - RVOL at or over the AVT setups' floor for the name's ADV (1.15,
+      1.3 or 1.5 -- grading.rvol_threshold): under it, longs won 25%,
+      over it 34%, and before 10:30 lost 20R on 34 trades
+    - under 5% above the open: longs 5%+ above it won 2 of 22
 
 Each item passes, fails, or can't be judged (n/a): no AVWAP before 9:30,
 too few daily closes for an MA on a recent listing. The score counts
@@ -56,14 +67,17 @@ SLEEP_PASS, SLEEP_FAIL = 7.0, 6.0  # from SLEEP_PASS up passes, under SLEEP_FAIL
 LIQUID_DOLLARS, LIQUID_SHARES = 30e6, 1e6  # a day, over each passes
 IBKR_VOLUME = 0.8  # IBKR's daily volume against the consolidated tape's
 LIQUIDITY_SESSIONS = 14  # astor.drivers.replay's ADR_SESSIONS, which ADV uses
+EXTENDED_PCT = 5.0  # a long this far above the open, or more, lost
 OPEN, EARLY_UNTIL, CLOSE = time(9, 30), time(9, 55), time(16, 0)  # ET; entries before EARLY_UNTIL lost
 
 
 @dataclass(frozen=True)
 class Item:
-    name: str  # "avwap", "50ma", "200ma"
+    name: str  # "avwap", "50ma", "200ma"; a long's "rvol", "open5"
     ok: bool | None  # None: can't be judged
-    level: float | None  # what the price was judged against
+    level: float | None  # what the price was judged against (rvol: its floor)
+    scored: bool = True  # False: shown for context, not in the score
+    value: float | None = None  # rvol: the RVOL; open5: % from the open
 
 
 @dataclass(frozen=True)
@@ -100,6 +114,9 @@ class Snapshot:
     closes: Sequence[float] = ()
     liquidity: Liquidity | None = None
     day_range: float | None = None  # ADR(1) so far, for the re-entry signal
+    session_open: float | None = None  # the first RTH bar's open
+    rvol: float | None = None  # the day so far, astor's (indicators.compute_rvol)
+    rvol_floor: float | None = None  # the AVT setups' for this ADV
 
 
 @dataclass(frozen=True)
@@ -114,10 +131,11 @@ class Checklist:
     sleep: float | None = None  # last night's, None when not given
     liquidity: Liquidity | None = None  # the ticker's; None when not known
     at: time | None = None  # the entry's minute, ET; None when not given
+    move_items: list[Item] = field(default_factory=list)  # a long's IN PLAY: rvol, open5
 
     @property
     def all_items(self) -> list[Item]:
-        return self.items + self.etf_items
+        return [i for i in self.items + self.etf_items + self.move_items if i.scored]
 
     @property
     def sleep_points(self) -> float | None:
@@ -171,17 +189,32 @@ def moving_average(closes: Sequence[float], n: int, price: float) -> float | Non
 def evaluate(snap: Snapshot, direction: str) -> list[Item]:
     long = direction == "long"
 
-    def judge(name: str, level: float | None) -> Item:
+    def judge(name: str, level: float | None, scored: bool) -> Item:
         if snap.price is None or level is None:
-            return Item(name, None, level)
+            return Item(name, None, level, scored)
         # Level with it is not past it: neither up nor down.
-        return Item(name, snap.price > level if long else snap.price < level, level)
+        return Item(name, snap.price > level if long else snap.price < level, level, scored)
 
-    items = [judge("avwap", snap.avwap)]
+    items = [judge("avwap", snap.avwap, not long)]
     for n in MAS:
         ma = moving_average(snap.closes, n, snap.price) if snap.price is not None else None
-        items.append(judge(f"{n}ma", ma))
+        items.append(judge(f"{n}ma", ma, False))
     return items
+
+
+def in_play(snap: Snapshot) -> list[Item]:
+    """A long's two: RVOL at the AVT floor, and under 5% above the open.
+    Neither before the open."""
+    if snap.rvol is None or snap.rvol_floor is None:
+        rvol = Item("rvol", None, snap.rvol_floor)
+    else:
+        rvol = Item("rvol", snap.rvol >= snap.rvol_floor, snap.rvol_floor, value=snap.rvol)
+    if snap.price is None or not snap.session_open:
+        open5 = Item("open5", None, snap.session_open)
+    else:
+        pct = (snap.price / snap.session_open - 1) * 100
+        open5 = Item("open5", round(pct, 6) < EXTENDED_PCT, snap.session_open, value=pct)
+    return [rvol, open5]
 
 
 def build(
@@ -191,7 +224,7 @@ def build(
     return Checklist(
         snap.symbol, direction, evaluate(snap, direction), etf,
         evaluate(etf_snap, direction) if etf_snap is not None else [], etf_problem, snap.price,
-        sleep, snap.liquidity, at,
+        sleep, snap.liquidity, at, in_play(snap) if direction == "long" else [],
     )
 
 
@@ -217,7 +250,26 @@ def _item_text(item: Item, direction: str) -> str:
     # The words say where the price is, so a short's pass reads "below".
     above = item.ok == (direction == "long")
     words = up if above else down
+    if not item.scored:  # context: where it is, no mark, no color
+        return f"· {words}{level}"
     return f"{_GREEN if item.ok else _RED}{'✓' if item.ok else '✗'} {words}{level}{_RESET}"
+
+
+def _move_text(item: Item) -> str:
+    if item.name == "rvol":
+        if item.ok is None:
+            return f"{_GREY}- RVOL n/a{_RESET}"
+        assert item.value is not None and item.level is not None
+        if item.ok:
+            return f"{_GREEN}✓ RVOL {item.value:.2f}, over {item.level:g}{_RESET}"
+        return f"{_RED}✗ RVOL {item.value:.2f}, under {item.level:g}: low-RVOL longs won 25%{_RESET}"
+    if item.ok is None:
+        return f"{_GREY}- from open n/a{_RESET}"
+    assert item.value is not None
+    if item.ok:
+        return f"{_GREEN}✓ {item.value:+.1f}% from open, under {EXTENDED_PCT:g}%{_RESET}"
+    return (f"{_RED}✗ {item.value:+.1f}% from open: longs {EXTENDED_PCT:g}%+ above it"
+            f" won 2 of 22{_RESET}")
 
 
 def _sleep_text(sleep: float | None) -> str:
@@ -276,6 +328,8 @@ def lines(c: Checklist) -> list[str]:
         out.append(f"  {c.etf:<{width}}  " + "   ".join(_item_text(i, c.direction) for i in c.etf_items))
     elif c.etf_problem:
         out.append(f"  {_RED}{c.etf_problem}{_RESET}")
+    if c.move_items:
+        out.append(f"  {_BOLD}IN PLAY{_RESET}  " + "   ".join(_move_text(i) for i in c.move_items))
     out.append(f"  {_BOLD}LIQUIDITY{_RESET}  {_liquidity_text(c.liquidity)}")
     out.append(f"  {_BOLD}ENTRY TIME{_RESET}  {_entry_text(c.at)}")
     return out
@@ -296,6 +350,10 @@ def record(c: Checklist) -> dict:
         "at": c.at.strftime("%H:%M") if c.at is not None else None,
         "entry_points": c.entry_points,
         "items": {i.name: i.ok for i in c.items},
+        "scored": [i.name for i in c.items if i.scored],
+        "move_items": {i.name: i.ok for i in c.move_items},
+        "rvol": next((i.value for i in c.move_items if i.name == "rvol"), None),
+        "from_open_pct": next((i.value for i in c.move_items if i.name == "open5"), None),
         "etf_items": {i.name: i.ok for i in c.etf_items},
         "levels": {i.name: i.level for i in c.items},
         "etf_problem": c.etf_problem or None,
