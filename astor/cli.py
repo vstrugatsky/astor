@@ -1658,7 +1658,7 @@ async def _live_console(
             elif cmd in ("mute", "unmute"):
                 driver.muted = cmd == "mute"
                 print(
-                    "  Setup, price and bias alerts muted: still shown, no bell. track/trail/orders still ring."
+                    "  Setup, price and bias alerts muted: still shown, no bell. track/trail (incl. still red), orders and RE-ENTRY still ring."
                     if driver.muted else "  Setup, price and bias alerts unmuted."
                 )
             elif cmd in ("pause", "resume"):

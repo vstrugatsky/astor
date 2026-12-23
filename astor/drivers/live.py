@@ -930,7 +930,8 @@ class LiveDriver:
         self._snapshots: dict[str, tuple[float, tm.Snapshot]] = {}
         self._background: set[asyncio.Task] = set()
         # `mute`: setup, price and bias alerts print without the bell. track, trail and
-        # order notices always ring -- they are about money already in.
+        # order notices always ring -- they are about money already in -- and so
+        # does RE-ENTRY, about money just taken out.
         self.muted = False
         # `pause SETUP SYM,...`: (setup, symbol) pairs whose alerts and
         # trigger notices stay off the screen -- still recorded -- until
