@@ -25,20 +25,20 @@ def _oks(items):
 
 
 def test_long_passes_above_everything() -> None:
-    snap = tm.Snapshot("NVDA", 110.0, session_open=105.0, avwap=108.0, closes=FLAT)
-    check("all four", _oks(tm.evaluate(snap, "long")), [True, True, True, True])
-    check("a short fails them all", _oks(tm.evaluate(snap, "short")), [False, False, False, False])
+    snap = tm.Snapshot("NVDA", 110.0, avwap=108.0, closes=FLAT)
+    check("all three", _oks(tm.evaluate(snap, "long")), [True, True, True])
+    check("a short fails them all", _oks(tm.evaluate(snap, "short")), [False, False, False])
 
 
 def test_short_mirrors_long() -> None:
-    snap = tm.Snapshot("ANT", 90.0, session_open=95.0, avwap=92.0, closes=FLAT)
-    check("all four, reversed", _oks(tm.evaluate(snap, "short")), [True, True, True, True])
+    snap = tm.Snapshot("ANT", 90.0, avwap=92.0, closes=FLAT)
+    check("all three, reversed", _oks(tm.evaluate(snap, "short")), [True, True, True])
 
 
 def test_level_with_it_is_not_past_it() -> None:
-    snap = tm.Snapshot("X", 100.0, session_open=100.0, avwap=100.0, closes=FLAT)
-    check("long: none pass", _oks(tm.evaluate(snap, "long")), [False, False, False, False])
-    check("short: none pass", _oks(tm.evaluate(snap, "short")), [False, False, False, False])
+    snap = tm.Snapshot("X", 100.0, avwap=100.0, closes=FLAT)
+    check("long: none pass", _oks(tm.evaluate(snap, "long")), [False, False, False])
+    check("short: none pass", _oks(tm.evaluate(snap, "short")), [False, False, False])
 
 
 def test_ma_includes_todays_price_like_the_alerts() -> None:
@@ -47,30 +47,29 @@ def test_ma_includes_todays_price_like_the_alerts() -> None:
 
 
 def test_before_the_open_and_a_short_history_are_na() -> None:
-    snap = tm.Snapshot("NEW", 110.0, closes=[100.0] * 60)  # no open/AVWAP; 60 closes
+    snap = tm.Snapshot("NEW", 110.0, closes=[100.0] * 60)  # no AVWAP; 60 closes
     items = tm.evaluate(snap, "long")
-    check("open, avwap, 200ma n/a; 50ma judged", _oks(items), [None, None, True, None])
+    check("avwap, 200ma n/a; 50ma judged", _oks(items), [None, True, None])
     c = tm.build("long", snap)
     check("score counts what was judged", (c.passed, c.judged), (1, 1))
 
 
 def test_score_over_ticker_and_etf() -> None:
-    nvda = tm.Snapshot("NVDA", 110.0, session_open=105.0, avwap=108.0, closes=FLAT)
-    smh = tm.Snapshot("SMH", 99.0, session_open=101.0, avwap=100.5, closes=FLAT)
+    nvda = tm.Snapshot("NVDA", 110.0, avwap=108.0, closes=FLAT)
+    smh = tm.Snapshot("SMH", 99.0, avwap=100.5, closes=FLAT)
     c = tm.build("long", nvda, "SMH", smh)
-    check("4 + 0 of 8", (c.passed, c.judged), (4, 8))
+    check("3 + 0 of 6", (c.passed, c.judged), (3, 6))
     out = tm.lines(c)
-    check("the score up top", "4/8" in out[0], True)
+    check("the score up top", "3/6" in out[0], True)
     check("a line per symbol", (out[1].strip().startswith("NVDA"), out[2].strip().startswith("SMH")), (True, True))
     check("failing items in red", "\033[31m✗ below AVWAP" in out[2], True)
     check("passing in green", "\033[32m✓ above AVWAP" in out[1], True)
 
 
 def test_short_words_say_where_the_price_is() -> None:
-    snap = tm.Snapshot("ANT", 90.0, session_open=95.0, avwap=92.0, closes=FLAT)
+    snap = tm.Snapshot("ANT", 90.0, avwap=92.0, closes=FLAT)
     line = tm.lines(tm.build("short", snap))[1]
     check("a passing short reads 'below'", "✓ below AVWAP 92.00" in line, True)
-    check("and 'down from open'", "✓ down from open 95.00" in line, True)
 
 
 def test_liquidity_scores_one_half_or_none() -> None:
@@ -85,18 +84,18 @@ def test_liquidity_scores_one_half_or_none() -> None:
     for adv, close, points in ((40e6, 20.0, 1.0), (40e6, 60.0, 0.5), (8e6, 2.0, 0.5), (8e6, 20.0, 0.0)):
         check(f"${adv / 1e6:g}M at ${close:g}", tm.liquidity(adv, [close] * 14).points, points)
 
-    snap = tm.Snapshot("KDK", 1.4, session_open=1.43, avwap=1.38, closes=FLAT,
+    snap = tm.Snapshot("KDK", 1.4, avwap=1.38, closes=FLAT,
                        liquidity=tm.liquidity(8e6, [1.4] * 14))
     c = tm.build("short", snap)
     check("half a point, one more judged", (c.passed - tm.build("short", replace(snap, liquidity=None)).passed,
-                                             c.judged), (0.5, 5))
+                                             c.judged), (0.5, 4))
     line = tm.lines(c)[-2]
     check("under its header", "LIQUIDITY" in line, True)
     check("dollars thin, in red", "\033[31m✗ $10.0M a day" in line, True)
     check("shares enough, in green", "\033[32m✓ 7.1M shares a day" in line, True)
     check("kept in the record", tm.record(c)["liquidity"], {"dollars": 10_000_000, "shares": 7_142_857, "points": 0.5})
     unknown = tm.build("short", replace(snap, liquidity=None))
-    check("unknown: n/a, not judged", ("n/a" in tm.lines(unknown)[-2], unknown.judged), (True, 4))
+    check("unknown: n/a, not judged", ("n/a" in tm.lines(unknown)[-2], unknown.judged), (True, 3))
 
 
 def test_no_etf_says_so() -> None:
@@ -181,14 +180,14 @@ def test_correl_args() -> None:
 
 
 def test_sleep_scores_one_half_or_none() -> None:
-    snap = tm.Snapshot("NVDA", 110.0, session_open=105.0, avwap=108.0, closes=FLAT)
-    for sleep, score, mark in ((7.0, "5/5", "\033[32m✓ slept 7"), (6.5, "4.5/5", "\033[33m~ slept 6.5"),
-                               (6.0, "4.5/5", "\033[33m~ slept 6"), (5.9, "4/5", "\033[31m✗ slept 5.9")):
+    snap = tm.Snapshot("NVDA", 110.0, avwap=108.0, closes=FLAT)
+    for sleep, score, mark in ((7.0, "4/4", "\033[32m✓ slept 7"), (6.5, "3.5/4", "\033[33m~ slept 6.5"),
+                               (6.0, "3.5/4", "\033[33m~ slept 6"), (5.9, "3/4", "\033[31m✗ slept 5.9")):
         c = tm.build("long", snap, sleep=sleep)
         check(f"{sleep}: score", c.score, score)
         check(f"{sleep}: shown", mark in tm.lines(c)[0], True)
     c = tm.build("long", snap)
-    check("none: not judged", (c.score, "sleep n/a" in tm.lines(c)[0]), ("4/4", True))
+    check("none: not judged", (c.score, "sleep n/a" in tm.lines(c)[0]), ("3/3", True))
     check("kept in the record", tm.record(tm.build("long", snap, sleep=6.5))["sleep"], 6.5)
 
 
@@ -335,7 +334,7 @@ def _untimed(c: tm.Checklist) -> tm.Checklist:
 
 def test_driver_judges_both_from_the_scanner() -> None:
     c = _untimed(asyncio.run(_driver({"NVDA": "SMH"}).checklist(_scanner(), "NVDA", "long")))
-    check("4/8, and liquid: 5/9", (c.etf, c.passed, c.judged), ("SMH", 5, 9))
+    check("3/6, and liquid: 4/7", (c.etf, c.passed, c.judged), ("SMH", 4, 7))
     check("the price kept for the record", c.price, 110.0)
 
 
@@ -343,7 +342,7 @@ def test_driver_adds_the_sessions_sleep() -> None:
     d = _driver({"NVDA": "SMH"})
     d.sleep = 6.5
     c = _untimed(asyncio.run(d.checklist(_scanner(), "NVDA", "long")))
-    check("4 + half for sleep + 1 liquid: 5.5/10", c.score, "5.5/10")
+    check("3 + half for sleep + 1 liquid: 4.5/8", c.score, "4.5/8")
 
 
 def test_console_shows_the_warnings_under_the_checklist() -> None:
@@ -352,7 +351,7 @@ def test_console_shows_the_warnings_under_the_checklist() -> None:
 
     from astor.cli import _show_checklist
 
-    snap = tm.Snapshot("NVDA", 110.0, session_open=105.0, avwap=108.0, closes=FLAT)
+    snap = tm.Snapshot("NVDA", 110.0, avwap=108.0, closes=FLAT)
 
     async def checklist(scanner, symbol, direction):
         return tm.build(direction, snap)
@@ -376,13 +375,13 @@ def test_console_shows_the_warnings_under_the_checklist() -> None:
 
 def test_driver_without_an_etf_judges_alone() -> None:
     c = _untimed(asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long")))
-    check("4/4, and liquid", (c.passed, c.judged), (5, 5))
+    check("3/3, and liquid", (c.passed, c.judged), (4, 4))
     check("and says why", "etf NVDA ETF" in c.etf_problem, True)
 
 
 def test_an_etf_mapped_to_itself_is_judged_alone() -> None:
     c = _untimed(asyncio.run(_driver({"SMH": "SMH"}).checklist(_scanner(), "SMH", "short")))
-    check("4/4 and liquid, no complaint", (c.passed, c.judged, c.etf_problem), (5, 5, ""))
+    check("3/3 and liquid, no complaint", (c.passed, c.judged, c.etf_problem), (4, 4, ""))
 
 
 def test_warning_names_only_unmapped_and_not_etfs() -> None:
@@ -395,14 +394,14 @@ def test_warning_names_only_unmapped_and_not_etfs() -> None:
 
 def test_entry_time() -> None:
     from datetime import time
-    snap = tm.Snapshot("NVDA", 110.0, 100.0, 105.0, [100.0] * 199)
+    snap = tm.Snapshot("NVDA", 110.0, 105.0, [100.0] * 199)
     base = tm.build("long", snap)
     for at, points, mark in ((time(9, 40), -1, "✗ 09:40 ET, before 9:55"), (time(9, 55), 1, "✓ 09:55 ET"),
                              (time(14, 0), 1, "✓ 14:00 ET"), (time(8, 0), None, "n/a"), (time(16, 0), None, "n/a")):
         c = tm.build("long", snap, at=at)
         got = (c.entry_points, c.passed - base.passed, c.judged - base.judged, mark in tm.lines(c)[-1])
         check(f"{at}", got, (points, points or 0, points is not None, True))
-    check("early costs a point: 3/5", tm.build("long", snap, at=time(9, 31)).score, "3/5")
+    check("early costs a point: 2/4", tm.build("long", snap, at=time(9, 31)).score, "2/4")
     check("kept in the record", {k: tm.record(tm.build("long", snap, at=time(9, 40)))[k] for k in ("at", "entry_points")},
           {"at": "09:40", "entry_points": -1.0})
 

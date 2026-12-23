@@ -1,23 +1,25 @@
 """Trader's Mate, part one: the checklist run before an entry.
 
 The trader trades alone and enters on impulse, warning signs or not. The
-checklist puts four of them in front of every entry -- shown above
+checklist puts three of them in front of every entry -- shown above
 buy/sell's `send?` and on demand with `check SYM l|s` -- for the ticker and
 for the ETF it trades with. A long wants each of them true; a short, each
 reversed:
 
-    1. up from the open
-    2. above AVWAP
-    3. above the 50-day moving average
-    4. above the 200-day moving average
+    1. above AVWAP
+    2. above the 50-day moving average
+    3. above the 200-day moving average
 
-Each item passes, fails, or can't be judged (n/a): no open or AVWAP before
-9:30, too few daily closes for an MA on a recent listing. The score counts
-only what was judged -- "6/8", or "5/7" with one n/a. It is shown, never
+"Up from the open" was a fourth until 2026-12-23: the year's longs above
+the open won 27%, those below it 35%, in both halves.
+
+Each item passes, fails, or can't be judged (n/a): no AVWAP before 9:30,
+too few daily closes for an MA on a recent listing. The score counts
+only what was judged -- "4/6", or "3/5" with one n/a. It is shown, never
 enforced: the trader's call, 2026-12-18.
 
 Last night's sleep, from tickers.txt, is one more item: 7 or more passes,
-under 6 fails, and in between counts half -- "6.5/9". The year's trades
+under 6 fails, and in between counts half -- "5.5/7". The year's trades
 said it matters: sleep 4 or less won 16% of the time, 6 or more 39%
 (2026-12-20). Without a score in the file it isn't judged.
 
@@ -59,7 +61,7 @@ OPEN, EARLY_UNTIL, CLOSE = time(9, 30), time(9, 55), time(16, 0)  # ET; entries 
 
 @dataclass(frozen=True)
 class Item:
-    name: str  # "open", "avwap", "50ma", "200ma"
+    name: str  # "avwap", "50ma", "200ma"
     ok: bool | None  # None: can't be judged
     level: float | None  # what the price was judged against
 
@@ -94,7 +96,6 @@ class Snapshot:
 
     symbol: str
     price: float | None
-    session_open: float | None = None
     avwap: float | None = None
     closes: Sequence[float] = ()
     liquidity: Liquidity | None = None
@@ -176,7 +177,7 @@ def evaluate(snap: Snapshot, direction: str) -> list[Item]:
         # Level with it is not past it: neither up nor down.
         return Item(name, snap.price > level if long else snap.price < level, level)
 
-    items = [judge("open", snap.session_open), judge("avwap", snap.avwap)]
+    items = [judge("avwap", snap.avwap)]
     for n in MAS:
         ma = moving_average(snap.closes, n, snap.price) if snap.price is not None else None
         items.append(judge(f"{n}ma", ma))
@@ -202,7 +203,6 @@ _GREEN, _RED, _YELLOW, _GREY, _BOLD, _RESET = (
 
 _WORDS = {
     # name: (long's pass, long's fail) -- a short's are swapped
-    "open": ("up from open", "down from open"),
     "avwap": ("above AVWAP", "below AVWAP"),
     "50ma": ("above 50MA", "below 50MA"),
     "200ma": ("above 200MA", "below 200MA"),
@@ -213,8 +213,7 @@ def _item_text(item: Item, direction: str) -> str:
     up, down = _WORDS[item.name]
     level = f" {item.level:.2f}" if item.level is not None else ""
     if item.ok is None:
-        what = up.split()[-1] if item.name != "open" else "open"
-        return f"{_GREY}- {what} n/a{_RESET}"
+        return f"{_GREY}- {up.split()[-1]} n/a{_RESET}"
     # The words say where the price is, so a short's pass reads "below".
     above = item.ok == (direction == "long")
     words = up if above else down

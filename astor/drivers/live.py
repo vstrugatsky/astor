@@ -1842,7 +1842,6 @@ class LiveDriver:
         )
         return tm.Snapshot(
             symbol, price,
-            ind.session_open if ind is not None else None,
             ind.avwap if ind is not None else None,
             levels.closes if levels is not None else (),
             tm.liquidity(levels.adv, levels.closes) if levels is not None else None,
