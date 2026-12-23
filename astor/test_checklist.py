@@ -56,6 +56,11 @@ def test_before_the_open_and_a_short_history_are_na() -> None:
     check("a long's MAs aren't scored, nor n/a in play", (c.passed, c.judged), (0, 0))
 
 
+def _plain(lines: list[str]) -> list[str]:
+    import re
+    return [re.sub(r"\x1b\[[0-9;]*m", "", x) for x in lines]
+
+
 def test_score_over_ticker_and_etf() -> None:
     nvda = tm.Snapshot("NVDA", 110.0, avwap=108.0, closes=FLAT)
     smh = tm.Snapshot("SMH", 99.0, avwap=100.5, closes=FLAT)
@@ -63,9 +68,11 @@ def test_score_over_ticker_and_etf() -> None:
     check("a long's AVWAP and MAs: shown, not scored", (c.passed, c.judged), (0, 0))
     out = tm.lines(c)
     check("the score up top", "0/0" in out[0], True)
-    check("a line per symbol", (out[1].strip().startswith("NVDA"), out[2].strip().startswith("SMH")), (True, True))
-    check("unscored: no mark, no color", "· below AVWAP 100.50" in out[2], True)
-    check("either side", "· above AVWAP 108.00" in out[1], True)
+    check("a long: no level row, the rules, then the context",
+          [x.strip().split()[0] for x in _plain(out)[1:]],
+          ["IN", "LIQUIDITY", "ENTRY", "not", "NVDA", "SMH"])
+    check("unscored: no mark, no color", "· below AVWAP 100.50" in out[-1], True)
+    check("either side", "· above AVWAP 108.00" in out[-2], True)
 
 
 def test_short_words_say_where_the_price_is() -> None:
@@ -91,18 +98,17 @@ def test_liquidity_scores_one_half_or_none() -> None:
     c = tm.build("short", snap)
     check("half a point, one more judged", (c.passed - tm.build("short", replace(snap, liquidity=None)).passed,
                                              c.judged), (0.5, 2))
-    line = tm.lines(c)[-2]
-    check("under its header", "LIQUIDITY" in line, True)
+    line = next(x for x in tm.lines(c) if "LIQUIDITY" in x)
     check("dollars thin, in red", "\033[31m✗ $10.0M a day" in line, True)
     check("shares enough, in green", "\033[32m✓ 7.1M shares a day" in line, True)
     check("kept in the record", tm.record(c)["liquidity"], {"dollars": 10_000_000, "shares": 7_142_857, "points": 0.5})
     unknown = tm.build("short", replace(snap, liquidity=None))
-    check("unknown: n/a, not judged", ("n/a" in tm.lines(unknown)[-2], unknown.judged), (True, 1))
+    check("unknown: n/a, not judged", ("n/a" in next(x for x in tm.lines(unknown) if "LIQUIDITY" in x), unknown.judged), (True, 1))
 
 
 def test_no_etf_says_so() -> None:
     c = tm.build("long", tm.Snapshot("ANT", 1.0), etf_problem="no ETF for ANT -- 'etf ANT ETF' to set one")
-    check("the problem shown", "no ETF for ANT" in tm.lines(c)[-4], True)
+    check("the problem shown", "no ETF for ANT" in tm.lines(c)[-1], True)
 
 
 def test_universe_etf_column() -> None:
@@ -404,7 +410,7 @@ def test_entry_time() -> None:
     for at, points, mark in ((time(9, 40), -1, "✗ 09:40 ET, before 9:55"), (time(9, 55), 1, "✓ 09:55 ET"),
                              (time(14, 0), 1, "✓ 14:00 ET"), (time(8, 0), None, "n/a"), (time(16, 0), None, "n/a")):
         c = tm.build("long", snap, at=at)
-        got = (c.entry_points, c.passed - base.passed, c.judged - base.judged, mark in tm.lines(c)[-1])
+        got = (c.entry_points, c.passed - base.passed, c.judged - base.judged, mark in next(x for x in tm.lines(c) if "ENTRY TIME" in x))
         check(f"{at}", got, (points, points or 0, points is not None, True))
     check("early costs a point: -1/1", tm.build("long", snap, at=time(9, 31)).score, "-1/1")
     check("kept in the record", {k: tm.record(tm.build("long", snap, at=time(9, 40)))[k] for k in ("at", "entry_points")},
@@ -418,9 +424,10 @@ def test_avwap_scores_for_a_short_only_and_mas_never() -> None:
     check("long: nothing scored", [i.scored for i in long], [False, False, False])
     check("short: AVWAP only", [i.scored for i in short], [True, False, False])
     check("still judged, for the record", _oks(long), [True, True, True])
-    line = tm.lines(tm.build("short", snap))[1]
-    check("a short's AVWAP marked", "\033[31m✗ above AVWAP 108.00" in line, True)
-    check("its MAs shown plain", "· above 50MA" in line, True)
+    out = tm.lines(tm.build("short", snap))
+    check("a short's AVWAP first, marked", "\033[31m✗ above AVWAP 108.00" in out[1], True)
+    check("its MAs below, plain", ("· above 50MA" in out[-1], "50MA" in out[1]), (True, False))
+    check("under a 'not scored' line", "not scored" in out[-2], True)
     check("the record says what counted", tm.record(tm.build("short", snap))["scored"], ["avwap"])
     etf = tm.build("short", snap, "SMH", tm.Snapshot("SMH", 99.0, avwap=100.5, closes=FLAT)).etf_items
     check("the ETF's AVWAP: shown, not scored", ([i.scored for i in etf], etf[0].ok), ([False, False, False], True))

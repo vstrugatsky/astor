@@ -322,19 +322,29 @@ def sleep_briefing(sleep: float) -> str:
 
 
 def lines(c: Checklist) -> list[str]:
+    """What counts first, then the context: the levels that aren't
+    scored, the ETF's row among them."""
     width = max(len(c.symbol), len(c.etf or ""))
-    out = [
-        f"{_BOLD}CHECK {c.symbol} {c.direction}  {c.score}{_RESET}   {_sleep_text(c.sleep)}",
-        f"  {c.symbol:<{width}}  " + "   ".join(_item_text(i, c.direction) for i in c.items),
-    ]
-    if c.etf_items:
-        out.append(f"  {c.etf:<{width}}  " + "   ".join(_item_text(i, c.direction) for i in c.etf_items))
-    elif c.etf_problem:
-        out.append(f"  {_RED}{c.etf_problem}{_RESET}")
+
+    def row(symbol: str, items: list[Item], indent: str = "  ") -> str:
+        return f"{indent}{symbol:<{width}}  " + "   ".join(_item_text(i, c.direction) for i in items)
+
+    scored = [i for i in c.items if i.scored]
+    out = [f"{_BOLD}CHECK {c.symbol} {c.direction}  {c.score}{_RESET}   {_sleep_text(c.sleep)}"]
+    if scored:
+        out.append(row(c.symbol, scored))
     if c.move_items:
         out.append(f"  {_BOLD}IN PLAY{_RESET}  " + "   ".join(_move_text(i) for i in c.move_items))
     out.append(f"  {_BOLD}LIQUIDITY{_RESET}  {_liquidity_text(c.liquidity)}")
     out.append(f"  {_BOLD}ENTRY TIME{_RESET}  {_entry_text(c.at)}")
+    context = [i for i in c.items if not i.scored]
+    out.append(f"  {_GREY}not scored:{_RESET}")
+    if context:
+        out.append(row(c.symbol, context, "    "))
+    if c.etf_items:
+        out.append(row(c.etf or "", c.etf_items, "    "))
+    elif c.etf_problem:
+        out.append(f"    {_RED}{c.etf_problem}{_RESET}")
     return out
 
 
