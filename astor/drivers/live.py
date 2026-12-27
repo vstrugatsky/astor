@@ -931,6 +931,7 @@ class LiveDriver:
         self.tickers_path: Path | None = None  # where `sleep N` saves it
         self.etfs: dict[str, str] = {}
         self._snapshots: dict[str, tuple[float, tm.Snapshot]] = {}
+        self._stock_types: dict[str, str] = {}  # IBKR's stockType, for the checklist's ADR note
         self._background: set[asyncio.Task] = set()
         # `mute`: setup, price and bias alerts print without the bell. track, trail and
         # order notices always ring -- they are about money already in -- and so
@@ -1873,16 +1874,35 @@ class LiveDriver:
         snap = await self._tm_snapshot(scanner, symbol)
         if snap is None or snap.price is None:
             return f"IBKR has no price for {symbol} -- no checklist."
-        at = datetime.now(ET).time()
+        kw = dict(sleep=self.sleep, at=datetime.now(ET).time(),
+                  adr=await self._is_adr(symbol) if direction == "long" else None)
         etf = self.etfs.get(symbol)
         if etf is None:
-            return tm.build(direction, snap, etf_problem=f"no ETF for {symbol} -- 'etf {symbol} ETF' to set one", sleep=self.sleep, at=at)
+            return tm.build(direction, snap, etf_problem=f"no ETF for {symbol} -- 'etf {symbol} ETF' to set one", **kw)
         if etf == symbol:
-            return tm.build(direction, snap, sleep=self.sleep, at=at)
+            return tm.build(direction, snap, **kw)
         etf_snap = await self._tm_snapshot(scanner, etf)
         if etf_snap is None or etf_snap.price is None:
-            return tm.build(direction, snap, etf, etf_problem=f"no data for {etf} -- judged {symbol} alone", sleep=self.sleep, at=at)
-        return tm.build(direction, snap, etf, etf_snap, sleep=self.sleep, at=at)
+            return tm.build(direction, snap, etf, etf_problem=f"no data for {etf} -- judged {symbol} alone", **kw)
+        return tm.build(direction, snap, etf, etf_snap, **kw)
+
+    async def _is_adr(self, symbol: str) -> bool | None:
+        """Whether IBKR calls `symbol` an ADR (ContractDetails.stockType),
+        asked once a symbol per session. None, and asked again next time,
+        if it can't say within CURVE_TIMEOUT."""
+        if symbol not in self._stock_types:
+            try:
+                contract = await self._contract(symbol)
+                if contract is None:
+                    return None
+                details = await asyncio.wait_for(self.ib.reqContractDetailsAsync(contract), CURVE_TIMEOUT)
+            except Exception:  # the timeout included: no note, not a failed checklist
+                logger.info("no stock type for %s in time; no ADR note", symbol)
+                return None
+            if not details:
+                return None
+            self._stock_types[symbol] = details[0].stockType
+        return self._stock_types[symbol] == "ADR"
 
     async def day_warnings(self, scanner: Scanner, store: TriggerStore, symbol: str, direction: str) -> list[str]:
         """Trader's Mate part two (astor.core.day_warnings): the day's

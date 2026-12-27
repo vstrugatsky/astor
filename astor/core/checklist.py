@@ -51,6 +51,11 @@ first 25 minutes won 31% and lost 27R, both halves of the year, and only
 3 of 80 made 2R; from 9:55 came the runners (2026-12-23). Outside the
 regular session it isn't judged -- the backtest had no entries there.
 
+A long on an ADR (IBKR's stockType, VNET, XPEV, BABA) gets a note under
+"not scored": the year's 52 ADR longs won 37% but lost 13R, both halves,
+and only one made 3R -- 7% of common-stock longs did, the runners the
+year's R came from (2026-12-28). Unscored until there are more of them.
+
 The ticker -> ETF map is a second column in universe.txt ("NVDA SMH"). A
 line without one is fine, and warm-cache reads the ETF as one more symbol
 to warm, so its daily closes are cached for the MAs.
@@ -134,6 +139,7 @@ class Checklist:
     liquidity: Liquidity | None = None  # the ticker's; None when not known
     at: time | None = None  # the entry's minute, ET; None when not given
     move_items: list[Item] = field(default_factory=list)  # a long's IN PLAY: rvol, open5
+    adr: bool | None = None  # a long's ticker is an ADR; None when not known, or a short
 
     @property
     def all_items(self) -> list[Item]:
@@ -223,11 +229,13 @@ def in_play(snap: Snapshot) -> list[Item]:
 def build(
     direction: str, snap: Snapshot, etf: str | None = None, etf_snap: Snapshot | None = None,
     etf_problem: str = "", sleep: float | None = None, at: time | None = None,
+    adr: bool | None = None,
 ) -> Checklist:
     return Checklist(
         snap.symbol, direction, evaluate(snap, direction), etf,
         evaluate(etf_snap, direction, etf=True) if etf_snap is not None else [], etf_problem, snap.price,
         sleep, snap.liquidity, at, in_play(snap) if direction == "long" else [],
+        adr if direction == "long" else None,
     )
 
 
@@ -360,6 +368,8 @@ def lines(c: Checklist) -> list[str]:
         out.append(row(c.etf or "", c.etf_items))
     elif c.etf_problem:
         out.append(f"    {_RED}{c.etf_problem}{_RESET}")
+    if c.adr:
+        out.append(f"    {_YELLOW}ADR: ADR longs won 37% and lost 13R this year; 1 of 52 made 3R{_RESET}")
     return out
 
 
@@ -385,6 +395,7 @@ def record(c: Checklist) -> dict:
         "etf_items": {i.name: i.ok for i in c.etf_items},
         "levels": {i.name: i.level for i in c.items},
         "etf_problem": c.etf_problem or None,
+        "adr": c.adr,
     }
 
 

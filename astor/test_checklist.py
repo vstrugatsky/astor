@@ -329,6 +329,7 @@ def _driver(etfs: dict[str, str]):
     d.etfs, d._snapshots, d._pending = etfs, {}, set()
     d.sleep = None
     d._subs = {"NVDA": object(), "SMH": object()}
+    d._stock_types = {"NVDA": "COMMON", "SMH": "ETF"}
     return d
 
 
@@ -470,6 +471,24 @@ def test_driver_reads_rvol_from_the_curve() -> None:
     rvol, open5 = c.move_items
     check("2x by 10:00, ADV $4B: floor 1.3", (rvol.value, rvol.level, rvol.ok), (2.0, 1.3, True))
     check("110 on a 105 open: +4.8%", (round(open5.value, 1), open5.ok), (4.8, True))
+
+
+def test_adr_note_for_a_long_only() -> None:
+    d = _driver({})
+    d._stock_types["NVDA"] = "ADR"
+    long = _untimed(asyncio.run(d.checklist(_scanner(), "NVDA", "long")))
+    short = _untimed(asyncio.run(d.checklist(_scanner(), "NVDA", "short")))
+    plain = _plain(tm.lines(long))
+    note = [x for x in plain if "ADR longs" in x]
+    check("an ADR long gets the note", (long.adr, len(note)), (True, 1))
+    check("...below 'not scored'", plain.index(note[0]) > plain.index(next(x for x in plain if "not scored" in x)), True)
+    check("...and doesn't move the score", (long.passed, long.judged),
+          (_untimed(asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long"))).passed,
+           _untimed(asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long"))).judged))
+    check("kept in the record", tm.record(long)["adr"], True)
+    check("not for a short", (short.adr, any("ADR" in x for x in _plain(tm.lines(short)))), (None, False))
+    common = _untimed(asyncio.run(_driver({}).checklist(_scanner(), "NVDA", "long")))
+    check("a common stock: no note", (common.adr, any("ADR" in x for x in _plain(tm.lines(common)))), (False, False))
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
