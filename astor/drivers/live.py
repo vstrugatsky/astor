@@ -1074,8 +1074,8 @@ class LiveDriver:
             store.commit()
             _print_alert(
                 f"[{bar.start:%H:%M:%S} ET] {_accent('PRICE ALERT', _ANSI_PURPLE)} {_bold(sym)} "
-                f"{direction}: {what}, close {_bold(f'{bar.close:.2f}')}, "
-                f"rvol {_bold(f'{rvol:.2f}') if rvol is not None else 'n/a'}",
+                f"{direction} rvol {_bold(f'{rvol:.2f}') if rvol is not None else 'n/a'}: "
+                f"{what}, close {_bold(f'{bar.close:.2f}')}",
                 not self.muted,
             )
 

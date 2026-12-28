@@ -201,8 +201,8 @@ def test_plain_alert_recorded_long_or_short() -> None:
     check("recorded short", recorded,
           [("price_alert", "short", "< 99.00", 99.0, None), ("price_alert", "short", "< avwap", 99.5, None)])
     check("shown", [x.split("] ")[1] for x in shown], [
-        "PRICE ALERT XYZ short: < 99.00, close 98.90, rvol n/a",
-        "PRICE ALERT XYZ short: < avwap (99.50), close 98.90, rvol n/a",
+        "PRICE ALERT XYZ short rvol n/a: < 99.00, close 98.90",
+        "PRICE ALERT XYZ short rvol n/a: < avwap (99.50), close 98.90",
     ])
 
 def _bars(*hlc):
@@ -411,7 +411,7 @@ def test_bias_through_the_driver() -> None:
         live._print_alert = keep
     check("recorded: both crossed on the one bar", recorded,
           [("price_alert", "long", "avwap", 0.5), ("price_alert", "long", "pdc", 0.5)])
-    check("shown", shown[0].endswith("PRICE ALERT XYZ long: crossed AVWAP 100.00, close 100.20, rvol 0.50"), True)
+    check("shown", shown[0].endswith("PRICE ALERT XYZ long rvol 0.50: crossed AVWAP 100.00, close 100.20"), True)
     check("listed", [plain(x) for x in d.price_alert_lines()], ["  XYZ    long bias  avwap 1x, pdc 1x"])
     check("unalert takes it", plain(d.remove_price_alerts("XYZ")), "removed: XYZ long bias")
 
