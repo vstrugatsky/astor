@@ -71,8 +71,10 @@ def test_score_over_ticker_and_etf() -> None:
     check("a long: no level row, the rules, then the context",
           [x.split()[1] if x[0] in "✓✗~-" else x.split()[0] for x in _plain(out)[1:]],
           ["SLEEP", "RVOL", "FROM", "LIQUIDITY", "ENTRY", "not", "NVDA", "SMH"])
-    check("unscored: no mark, no color", "· below AVWAP 100.50" in out[-1], True)
-    check("either side", "· above AVWAP 108.00" in out[-2], True)
+    check("the context rows: no prices, columns aligned", _plain(out)[-2:],
+          ["    NVDA  above AVWAP   above 50MA   above 200MA", "    SMH   below AVWAP   below 50MA   below 200MA"])
+    check("the word green on the direction's side, red off it",
+          (f"{tm._GREEN}above{tm._RESET} AVWAP" in out[-2], f"{tm._RED}below{tm._RESET} AVWAP" in out[-1]), (True, True))
 
 
 def test_short_words_say_where_the_price_is() -> None:
@@ -437,7 +439,9 @@ def test_avwap_scores_for_a_short_only_and_mas_never() -> None:
     check("still judged, for the record", _oks(long), [True, True, True])
     out = tm.lines(tm.build("short", snap))
     check("a short's AVWAP after sleep, marked", _plain(out)[2], "✗ AVWAP       above 108.00")
-    check("its MAs below, plain", ("· above 50MA" in out[-1], "50MA" in out[2]), (True, False))
+    check("below, all three, the AVWAP again", (_plain(out)[-1], "50MA" in out[2]),
+          ("    NVDA  above AVWAP   above 50MA   above 200MA", False))
+    check("a short: above is red", f"{tm._RED}above{tm._RESET} 50MA" in out[-1], True)
     check("under a 'not scored' line", "not scored" in out[-2], True)
     check("the record says what counted", tm.record(tm.build("short", snap))["scored"], ["avwap"])
     etf = tm.build("short", snap, "SMH", tm.Snapshot("SMH", 99.0, avwap=100.5, closes=FLAT)).etf_items

@@ -253,17 +253,18 @@ _WORDS = {
 }
 
 
-def _item_text(item: Item, direction: str) -> str:
+def _context_cell(item: Item, direction: str) -> str:
+    """One level in the context rows: where the price is, no price, the
+    word green when it's the direction's side and red when it isn't --
+    padded so AVWAP, 50MA and 200MA line up from row to row."""
     up, down = _WORDS[item.name]
-    level = f" {item.level:.2f}" if item.level is not None else ""
+    width = max(len(up), len(down))
     if item.ok is None:
-        return f"{_GREY}- {up.split()[-1]} n/a{_RESET}"
-    # The words say where the price is, so a short's pass reads "below".
+        text = f"{up.split()[-1]} n/a"
+        return f"{_GREY}{text}{_RESET}" + " " * (width - len(text))
     above = item.ok == (direction == "long")
-    words = up if above else down
-    if not item.scored:  # context: where it is, no mark, no color
-        return f"· {words}{level}"
-    return f"{_GREEN if item.ok else _RED}{'✓' if item.ok else '✗'} {words}{level}{_RESET}"
+    word, label = (up if above else down).split()
+    return f"{_GREEN if item.ok else _RED}{word}{_RESET} {label}" + " " * (width - len(word) - 1 - len(label))
 
 
 _LABEL = 10  # the label column's width: "ENTRY TIME"
@@ -353,17 +354,17 @@ def lines(c: Checklist) -> list[str]:
     width = max(len(c.symbol), len(c.etf or ""))
 
     def row(symbol: str, items: list[Item]) -> str:
-        return f"    {symbol:<{width}}  " + "   ".join(_item_text(i, c.direction) for i in items)
+        return (f"    {symbol:<{width}}  " + "   ".join(_context_cell(i, c.direction) for i in items)).rstrip()
 
     out = [f"{_BOLD}CHECK {c.symbol} {c.direction}  {c.score}{_RESET}", _sleep_check(c.sleep)]
     out += [_level_check(i, c.direction) for i in c.items if i.scored]
     out += [_move_check(i) for i in c.move_items]
     out.append(_liquidity_check(c.liquidity))
     out.append(_entry_check(c.at))
-    context = [i for i in c.items if not i.scored]
+    # The ticker's row has all three, a short's scored AVWAP too, so it
+    # lines up with the ETF's under it
     out.append(f"  {_GREY}not scored:{_RESET}")
-    if context:
-        out.append(row(c.symbol, context))
+    out.append(row(c.symbol, c.items))
     if c.etf_items:
         out.append(row(c.etf or "", c.etf_items))
     elif c.etf_problem:
