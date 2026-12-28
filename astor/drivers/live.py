@@ -662,7 +662,7 @@ def _overshoot_cost(
 
 def _format_order_alert(
     label: str, a: SetupAlert, held: bool = False, slip: float | None = None,
-    borrow: str | None = None, take_profits: bool = False,
+    borrow: str | None = None, take_profits: bool = False, rvol: float | None = None,
 ) -> str:
     """One line, sized to be acted on rather than studied.
 
@@ -730,21 +730,22 @@ def _format_order_alert(
         marker += f"{_accent(f'({borrow})', _ANSI_PURPLE)} "
     return (
         f"[{a.bar_start:%H:%M:%S} ET] {_accent(label, color)} {_bold(a.symbol)} "
-        f"{marker}{a.direction}; {rr}target: {target} "
+        f"{marker}{a.direction} rvol {_bold(f'{rvol:.2f}') if rvol is not None else 'n/a'}; "
+        f"{rr}target: {target} "
         f"stop: {_bold(f'{a.stop:.2f}')} {sized}{tail}"
     )
 
 
 def _print_setup_alert(
     a: SetupAlert, held: bool = False, bell: bool = True, slip: float | None = None,
-    borrow: str | None = None, take_profits: bool = False,
+    borrow: str | None = None, take_profits: bool = False, rvol: float | None = None,
 ) -> None:
     """One entry point for every setup-produced alert; the only thing that
     differs by kind is what it is called."""
     _print_alert(
         _format_order_alert(
             "AVWAP TOUCH" if isinstance(a, TouchAlert) else "CAPITULATION", a, held, slip, borrow,
-            take_profits,
+            take_profits, rvol,
         ),
         bell,
     )
@@ -1725,9 +1726,12 @@ class LiveDriver:
             logger.exception("No quote for %s", contract.symbol)
             return None
 
-    async def _print_setup_alert_sized(self, alert: SetupAlert, held: bool, bell: bool) -> None:
-        """The alert, its size cut for slippage at the stop. Waits at most
-        1.5s for the quote; the alert prints either way."""
+    async def _print_setup_alert_sized(
+        self, alert: SetupAlert, held: bool, bell: bool, rvol: float | None = None,
+    ) -> None:
+        """The alert, its size cut for slippage at the stop, with the day's
+        RVOL so far. Waits at most 1.5s for the quote; the alert prints
+        either way."""
         slip = None
         try:
             bars = self._subs.get(alert.symbol)
@@ -1740,7 +1744,7 @@ class LiveDriver:
             take_profits = isinstance(alert, CapitulationAlert) and any(
                 num0(p.position) * sign < 0 for p in held_positions(self.ib, alert.symbol)
             )
-            _print_setup_alert(alert, held, bell, slip, borrow, take_profits)
+            _print_setup_alert(alert, held, bell, slip, borrow, take_profits, rvol)
 
     async def _in_rth(self, symbol: str) -> bool:
         now = datetime.now(ET)
@@ -2845,8 +2849,12 @@ class LiveDriver:
                     if self.is_paused(_alert_setup(alert), alert.symbol):
                         continue
                     # The quote for slippage is awaited; this callback isn't async.
+                    # The day's RVOL so far, as a price alert shows it
+                    ind, curve = scanner.indicators.get(symbol), scanner.curves.get(symbol)
+                    rvol = (compute_rvol(ind.cum_volume, bar_event.start, curve)
+                            if ind is not None and curve is not None else None)
                     task = asyncio.create_task(self._print_setup_alert_sized(
-                        alert, alert.symbol in self.positions, not self.muted
+                        alert, alert.symbol in self.positions, not self.muted, rvol
                     ))
                     self._alert_tasks.add(task)
                     task.add_done_callback(self._alert_tasks.discard)

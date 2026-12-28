@@ -5,6 +5,7 @@ uv run python -m astor.test_setups
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -906,7 +907,9 @@ def test_alert_line_is_an_order_ticket() -> None:
     line = _format_order_alert("CAPITULATION", a)
     # R:R is 9.0 by construction here; pace leads instead, as a multiple
     # of an average day's.
-    check("pace leads, right after the direction", "short; pace " in line, True)
+    check("rvol right after the direction, n/a without one", "short rvol n/a; pace " in line, True)
+    with_rvol = re.sub(r"\x1b\[[0-9;]*m", "", _format_order_alert("CAPITULATION", a, rvol=0.69))
+    check("the day's rvol, then pace", "ABAT short rvol 0.69; pace " in with_rvol, True)
     check("as a multiple of an average day's", "4.3x" in line, True)
     check("no R:R", "R:R" in line, False)
     for needed in ("CAPITULATION", "ABAT", "short", "target: ", "2.55", "stop: ", "2.62", "1428"):
