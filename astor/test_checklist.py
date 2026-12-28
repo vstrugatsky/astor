@@ -117,15 +117,17 @@ def test_no_etf_says_so() -> None:
 
 
 def test_universe_etf_column() -> None:
-    text = "AA\nNVDA SMH\n# comment line\nAAPL  # mega cap\n"
+    text = "# header\nNVDA SMH\nAA\n\nAAPL  # mega cap\n"
     check("parsed", tm.parse_etfs(text), {"NVDA": "SMH"})
     out = tm.set_etf(text, "aapl", "qqq")
-    check("rewritten in place, comment kept", out.splitlines()[3], "AAPL QQQ  # mega cap")
-    check("the rest untouched", out.splitlines()[:3], text.splitlines()[:3])
+    check("rewritten, comment kept, sorted", out.splitlines(),
+          ["# header", "", "AA", "AAPL QQQ  # mega cap", "NVDA SMH"])
     out = tm.set_etf(out, "NVDA", "SOXX")
     check("changed", tm.parse_etfs(out)["NVDA"], "SOXX")
     out = tm.set_etf(out, "ANT", "IWM")
-    check("added at the end", out.splitlines()[-1], "ANT IWM")
+    check("added in its place", out.splitlines()[2:], ["AA", "AAPL QQQ  # mega cap", "ANT IWM", "NVDA SOXX"])
+    check("an unsorted file comes out sorted", tm.set_etf("ZTO\nXRX\nBTC\n", "CAT", "XLI"),
+          "BTC\nCAT XLI\nXRX\nZTO\n")
 
 
 def test_warm_cache_reads_the_etf_as_a_symbol() -> None:

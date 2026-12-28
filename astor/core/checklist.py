@@ -417,19 +417,25 @@ def parse_etfs(text: str) -> dict[str, str]:
 
 def set_etf(text: str, symbol: str, etf: str) -> str:
     """universe.txt with `symbol` mapped to `etf`: its line rewritten, or
-    added at the end when it has none. Everything else as it was."""
+    added when it has none, and the symbol lines sorted alphabetically.
+    Lines without a symbol (comments, blanks) go first, in their order;
+    a line's own comment stays with it."""
     symbol, etf = symbol.upper(), etf.upper()
-    out, found = [], False
+    head, lines, found = [], [], False
     for line in text.splitlines():
         body, hash_, comment = line.partition("#")
         words = body.replace(",", " ").split()
-        if words and words[0].upper() == symbol and not found:
+        if not words:
+            head.append(line)
+            continue
+        if words[0].upper() == symbol and not found:
             found = True
             line = f"{symbol} {etf}" + (f"  #{comment}" if hash_ else "")
-        out.append(line)
+        lines.append((words[0].upper(), line))
     if not found:
-        out.append(f"{symbol} {etf}")
-    return "\n".join(out) + "\n"
+        lines.append((symbol, f"{symbol} {etf}"))
+    lines.sort(key=lambda kv: kv[0])  # stable: a repeated symbol keeps its order
+    return "\n".join(head + [line for _, line in lines]) + "\n"
 
 
 def valid_symbol(s: str) -> bool:
