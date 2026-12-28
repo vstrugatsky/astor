@@ -45,8 +45,8 @@ it, so IBKR's figure is raised to match the backtest's. Shares come from
 the dollar figure over the average close -- the daily bars astor keeps
 carry no share volume. Without daily bars it isn't judged.
 
-The minute of the entry is one more, and it can cost a point: before
-9:55 ET counts -1, from 9:55 to the close +1. The year's entries in the
+The minute of the entry is one more: before 9:55 ET it fails (0), from
+9:55 to the close it passes (+1). It cost a point until 2026-12-28. The year's entries in the
 first 25 minutes won 31% and lost 27R, both halves of the year, and only
 3 of 80 made 2R; from 9:55 came the runners (2026-12-23). Outside the
 regular session it isn't judged -- the backtest had no entries there.
@@ -179,10 +179,10 @@ def sleep_points(sleep: float | None) -> float | None:
 
 
 def entry_points(at: time | None) -> float | None:
-    """-1 before 9:55 ET, +1 from then to the close, None outside it."""
+    """0 before 9:55 ET, +1 from then to the close, None outside it."""
     if at is None or not OPEN <= at < CLOSE:
         return None
-    return -1.0 if at < EARLY_UNTIL else 1.0
+    return 0.0 if at < EARLY_UNTIL else 1.0
 
 
 def moving_average(closes: Sequence[float], n: int, price: float) -> float | None:
@@ -328,9 +328,9 @@ def _entry_check(at: time | None) -> str:
     points = entry_points(at)
     if points is None:
         return _check(None, "ENTRY TIME", "n/a: outside 9:30-16:00 ET")
-    if points < 0:
+    if not points:
         return _check(False, "ENTRY TIME", f"{at:%H:%M} ET, before 9:55: the first 25 minutes won 31%"
-                                           " and lost 27R this year (-1)")
+                                           " and lost 27R this year")
     return _check(True, "ENTRY TIME", f"{at:%H:%M} ET, from 9:55 on")
 
 

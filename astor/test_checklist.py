@@ -417,15 +417,15 @@ def test_warning_names_only_unmapped_and_not_etfs() -> None:
 def test_entry_time() -> None:
     snap = tm.Snapshot("NVDA", 110.0, 105.0, [100.0] * 199)
     base = tm.build("long", snap)
-    for at, points, mark in ((time(9, 40), -1, "✗ ENTRY TIME  09:40 ET, before 9:55"), (time(9, 55), 1, "✓ ENTRY TIME  09:55 ET"),
+    for at, points, mark in ((time(9, 40), 0, "✗ ENTRY TIME  09:40 ET, before 9:55"), (time(9, 55), 1, "✓ ENTRY TIME  09:55 ET"),
                              (time(14, 0), 1, "✓ ENTRY TIME  14:00 ET"), (time(8, 0), None, "- ENTRY TIME  n/a"),
                              (time(16, 0), None, "- ENTRY TIME  n/a")):
         c = tm.build("long", snap, at=at)
         got = (c.entry_points, c.passed - base.passed, c.judged - base.judged, next(x for x in _plain(tm.lines(c)) if "ENTRY TIME" in x).startswith(mark))
         check(f"{at}", got, (points, points or 0, points is not None, True))
-    check("early costs a point: -1/1", tm.build("long", snap, at=time(9, 31)).score, "-1/1")
+    check("early fails, no point off: 0/1", tm.build("long", snap, at=time(9, 31)).score, "0/1")
     check("kept in the record", {k: tm.record(tm.build("long", snap, at=time(9, 40)))[k] for k in ("at", "entry_points")},
-          {"at": "09:40", "entry_points": -1.0})
+          {"at": "09:40", "entry_points": 0.0})
 
 
 
