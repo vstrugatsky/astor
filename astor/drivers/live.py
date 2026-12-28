@@ -150,6 +150,11 @@ BREAKEVEN_MARGIN_PCT = 0.05
 # checks, without taking one of the live-bar slots.
 SNAPSHOT_TTL_SECONDS = 60.0
 CURVE_TIMEOUT = 4.0  # seconds; an unwarmed symbol's curve is 20 sessions of bars
+# The session's bars so far are asked for as "the last N seconds". Under a
+# minute there's no completed 1-min bar to get, and IBKR rejects the
+# duration outright (error 321, "requested duration is invalid" -- every
+# symbol activated in 9:30's first minute, 2026-12-28).
+MIN_BACKFILL_SECONDS = 60
 
 # Notifications bypass auto_grade entirely (2026-09-02, "for now" -- not a
 # permanent call) and use a flat time cutoff instead. grade_trigger
@@ -1823,7 +1828,7 @@ class LiveDriver:
         ind = None
         open_dt = datetime.combine(self.session, RTH_OPEN, tzinfo=ET)
         elapsed = int((datetime.now(ET) - open_dt).total_seconds())
-        if elapsed > 0:
+        if elapsed >= MIN_BACKFILL_SECONDS:
             async with self._ref.sem:
                 bars = await self.ib.reqHistoricalDataAsync(
                     contracts[symbol], endDateTime="", durationStr=f"{elapsed} S",
@@ -2731,7 +2736,7 @@ class LiveDriver:
         open_dt = datetime.combine(self.session, RTH_OPEN, tzinfo=ET)
         elapsed = max(0, int((datetime.now(ET) - open_dt).total_seconds()))
 
-        if elapsed > 0:
+        if elapsed >= MIN_BACKFILL_SECONDS:
             async with self._ref.sem:
                 bars = await self.ib.reqHistoricalDataAsync(
                     contract,
