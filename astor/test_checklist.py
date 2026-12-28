@@ -121,13 +121,13 @@ def test_universe_etf_column() -> None:
     check("parsed", tm.parse_etfs(text), {"NVDA": "SMH"})
     out = tm.set_etf(text, "aapl", "qqq")
     check("rewritten, comment kept, sorted", out.splitlines(),
-          ["# header", "", "AA", "AAPL QQQ  # mega cap", "NVDA SMH"])
+          ["# header", "", "AA", "AAPL qqq  # mega cap", "NVDA smh"])
     out = tm.set_etf(out, "NVDA", "SOXX")
     check("changed", tm.parse_etfs(out)["NVDA"], "SOXX")
     out = tm.set_etf(out, "ANT", "IWM")
-    check("added in its place", out.splitlines()[2:], ["AA", "AAPL QQQ  # mega cap", "ANT IWM", "NVDA SOXX"])
+    check("added in its place", out.splitlines()[2:], ["AA", "AAPL qqq  # mega cap", "ANT iwm", "NVDA soxx"])
     check("an unsorted file comes out sorted", tm.set_etf("ZTO\nXRX\nBTC\n", "CAT", "XLI"),
-          "BTC\nCAT XLI\nXRX\nZTO\n")
+          "BTC\nCAT xli\nXRX\nZTO\n")
 
 
 def test_warm_cache_reads_the_etf_as_a_symbol() -> None:

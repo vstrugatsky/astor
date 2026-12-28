@@ -417,7 +417,8 @@ def parse_etfs(text: str) -> dict[str, str]:
 
 def set_etf(text: str, symbol: str, etf: str) -> str:
     """universe.txt with `symbol` mapped to `etf`: its line rewritten, or
-    added when it has none, and the symbol lines sorted alphabetically.
+    added when it has none; every line's ETF lowercase (easier to read),
+    and the symbol lines sorted alphabetically.
     Lines without a symbol (comments, blanks) go first, in their order;
     a line's own comment stays with it."""
     symbol, etf = symbol.upper(), etf.upper()
@@ -430,10 +431,12 @@ def set_etf(text: str, symbol: str, etf: str) -> str:
             continue
         if words[0].upper() == symbol and not found:
             found = True
-            line = f"{symbol} {etf}" + (f"  #{comment}" if hash_ else "")
+            words = [symbol, etf]
+        if len(words) >= 2:
+            line = " ".join([words[0], words[1].lower(), *words[2:]]) + (f"  #{comment}" if hash_ else "")
         lines.append((words[0].upper(), line))
     if not found:
-        lines.append((symbol, f"{symbol} {etf}"))
+        lines.append((symbol, f"{symbol} {etf.lower()}"))
     lines.sort(key=lambda kv: kv[0])  # stable: a repeated symbol keeps its order
     return "\n".join(head + [line for _, line in lines]) + "\n"
 
