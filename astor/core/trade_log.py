@@ -253,6 +253,21 @@ def trading_day(at: datetime) -> date:
     return d
 
 
+# `trades` keeps reporting the day that just closed past IBKR's 20:00
+# roll, to 4:00 ET: the day's rows go into the sheet late in the evening
+# (midnight PT is 3:00 ET), and IBKR still answers with its fills then
+# (2026-12-28, 23:02 ET). Overnight fills from 21:00 show from 4:00.
+REPORT_ROLLS_AT = time(4, 0)
+
+
+def report_day(at: datetime) -> date:
+    """The trading day `trades` reports at `at` (ET): IBKR's, with its
+    roll moved from 20:00 to REPORT_ROLLS_AT -- the clock set back by the
+    hours between them."""
+    shift = timedelta(hours=24) - (datetime.combine(date.min, DAY_ROLLS_AT) - datetime.combine(date.min, REPORT_ROLLS_AT))
+    return trading_day(at - shift)  # 8 hours: 4:00 reads as the 20:00 before it
+
+
 def trading_day_window(day: date, tz) -> tuple[datetime, datetime]:
     """Where `day` starts and ends: the weekday before's 20:00 (Friday's
     for a Monday) up to its own."""

@@ -237,6 +237,22 @@ def test_a_carried_entry_from_astors_own_records() -> None:
     check("agrees, commission in it", t.lots[0].price, 78.10)
 
 
+def test_trades_reports_the_closed_day_until_4am() -> None:
+    """`trades sheet` at 20:00 PT, 2026-12-28: 'No trades today' -- IBKR's
+    day had rolled at 20:00 ET. The report's rolls at 4:00 ET."""
+    from datetime import date
+
+    from astor.core.trade_log import report_day
+
+    mon, tue = date(2026, 12, 28), date(2026, 12, 29)
+    check("the session", report_day(datetime(2026, 12, 28, 10, 24, tzinfo=ET)), mon)
+    check("past IBKR's roll: still the day", report_day(datetime(2026, 12, 28, 20, 0, tzinfo=ET)), mon)
+    check("midnight PT", report_day(datetime(2026, 12, 29, 3, 0, tzinfo=ET)), mon)
+    check("3:59", report_day(datetime(2026, 12, 29, 3, 59, tzinfo=ET)), mon)
+    check("4:00: the next", report_day(datetime(2026, 12, 29, 4, 0, tzinfo=ET)), tue)
+    check("Friday night: Friday's", report_day(datetime(2027, 1, 1, 23, 0, tzinfo=ET)), date(2027, 1, 1))
+
+
 def test_the_trading_day_rolls_at_8pm() -> None:
     """IBKR's 23x5 day: 20:00 the evening before to 20:00. PL, 2026-12-11:
     bought 16:54, after a restart made live's session Monday's."""

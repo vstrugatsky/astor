@@ -75,7 +75,7 @@ from astor.core.scanner import Scanner
 from astor.core.session_file import TickersFile, parse_tickers_file, uses_keywords
 from astor.core.setups import ALL_SETUPS, SETUPS_BY_NAME, pace_label, rev_rvol_threshold
 from astor.core.store import TriggerStore
-from astor.core.trade_log import trading_day, trading_day_window
+from astor.core.trade_log import report_day, trading_day_window
 from astor.drivers import console_io
 from astor.drivers.ibnum import num, num0, o_aux, o_lmt, o_qty
 from astor.drivers.live import _ANSI_GREEN, _ANSI_RED, LiveDriver, _accent, position_pnl
@@ -872,7 +872,7 @@ async def cmd_trades(args: argparse.Namespace) -> int:
     logger.info("Connecting to %s:%d...", args.host, args.port)
     await ib.connectAsync(args.host, args.port, clientId=args.client_id, timeout=15, readonly=True)
     try:
-        session = date.fromisoformat(args.date) if args.date else trading_day(datetime.now(ET))
+        session = date.fromisoformat(args.date) if args.date else report_day(datetime.now(ET))
         store = TriggerStore(Path(args.db))
         trades = await todays_trades(ib, store, session)
         print(f"Trades {session}")
@@ -1680,11 +1680,12 @@ async def _live_console(
             elif cmd == "trades":
                 # IBKR's trading day, not the session live targets: started
                 # after the close, that's the next one, and today's after-hours
-                # fills would be missing (PL, 2026-12-11).
+                # fills would be missing (PL, 2026-12-11). Past IBKR's 20:00
+                # roll, still today's until 4:00 ET: report_day.
                 if rest.strip().lower() not in ("", "sheet"):
                     print("  Usage: trades [sheet]  ('sheet' also copies the exits as the trading sheet's rows)")
                     continue
-                day = trading_day(datetime.now(ET))
+                day = report_day(datetime.now(ET))
                 trades = await todays_trades(driver.ib, store, day)
                 for line in format_trades(trades, _pnl_color):
                     print(line)
