@@ -981,6 +981,12 @@ class LiveDriver:
         levels = scanner.levels.get(sym)
         ind = scanner.indicators.get(sym)
         now = ind.last_close if ind is not None else None
+        if now is None and spec.kind in ("price", "ma", "pdh", "pdl", "bias") and levels is not None:
+            # Before the open: the prior close. A bias set then didn't arm a
+            # thing -- EOSE 2026-12-29, set 9:11, PDH 1.87, prior close
+            # 1.81: no close after the open got back under PDH, so its
+            # breakout from 9:30 never alerted.
+            now = levels.prev_close or None
         if spec.kind == "bias":
             watch, replaced = self.price_alerts.set_bias(spec)
             if watch is None:
@@ -990,8 +996,6 @@ class LiveDriver:
             was = f" (was {replaced.label()})" if replaced is not None else ""
             adr = f" -- ADR {levels.adr:.2f}" if levels is not None and levels.adr else " -- no ADR yet, so no signals"
             return f"bias set: {_bold(sym)} {spec.label()}{was}{adr}: avwap, pdc, pdh, pdl, reversal"
-        if now is None and spec.kind in ("price", "ma", "pdh", "pdl") and levels is not None:
-            now = levels.prev_close or None
         ref = reference(spec, now, levels, ind) if now is not None else None
         start = side(spec, now, ref, band(levels)) if now is not None else None
         if spec.kind == "ma" and (levels is None or len(levels.closes) < (spec.ma or 0) - 1):

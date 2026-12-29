@@ -378,6 +378,30 @@ def test_bias_seeds_from_the_day_so_far() -> None:
     check("0.65 back off 102.00: fires", got, [["reversal"]])
 
 
+def test_bias_set_before_the_open_starts_from_the_prior_close() -> None:
+    """EOSE 2026-12-29: the long bias set at 9:11, PDH 1.87 over a 1.81
+    prior close. Without a last close nothing armed, and the breakout
+    from 9:30 never alerted. From the prior close (100, under PDH 101),
+    it fires from 9:34, once the open's quiet is over."""
+    from types import SimpleNamespace as NS
+
+    from astor.drivers.live import LiveDriver
+
+    d = LiveDriver.__new__(LiveDriver)
+    d.price_alerts, d._subs, d._pending, d.muted = PriceAlertBook(), {"XYZ": None}, set(), False
+    d.log_plan = lambda *a, **k: None
+    scanner = NS(levels={"XYZ": _levels()}, curves={}, indicators={})
+    d.add_price_alert(scanner, parse_alert("XYZ l"))
+    w = d.price_alerts.biases["XYZ"]
+    check("under PDH: armed", (w.pd_armed["pdh"], w.pd_armed["pdl"]), (True, False))
+    check("at the prior close: red to green not armed", w.day_armed, False)
+    opening = [(101.5, 101.0, 101.4)]
+    out = [n for n, _ in w.on_bar(_bars(*opening)[0], _levels(), None, quiet=True)]
+    check("the open's quiet: held", (out, w.pd_armed["pdh"]), ([], True))
+    out = [n for n, _ in w.on_bar(_bars((101.6, 101.3, 101.5))[0], _levels(), None)]
+    check("fires once it may", out, ["pdh"])
+
+
 def test_bias_through_the_driver() -> None:
     import re
     from types import SimpleNamespace as NS
