@@ -405,6 +405,12 @@ def record(c: Checklist) -> dict:
 _SYM = re.compile(r"^[A-Z][A-Z0-9.]{0,9}$")
 
 
+def ib_symbol(s: str) -> str:
+    """IBKR's spelling: a class share's dot is a space ('MOG.A' -> 'MOG A'),
+    as watch has it. universe.txt keeps the dot, one word per column."""
+    return s.upper().replace(".", " ")
+
+
 def parse_etfs(text: str) -> dict[str, str]:
     """{ticker: ETF} from universe.txt: 'NVDA SMH' maps, 'NVDA' alone
     doesn't. Comments and blank lines skipped."""
@@ -412,7 +418,7 @@ def parse_etfs(text: str) -> dict[str, str]:
     for line in text.splitlines():
         words = line.split("#", 1)[0].replace(",", " ").split()
         if len(words) >= 2:
-            out[words[0].upper()] = words[1].upper()
+            out[ib_symbol(words[0])] = ib_symbol(words[1])
     return out
 
 
@@ -422,7 +428,7 @@ def set_etf(text: str, symbol: str, etf: str) -> str:
     and the symbol lines sorted alphabetically.
     Lines without a symbol (comments, blanks) go first, in their order;
     a line's own comment stays with it."""
-    symbol, etf = symbol.upper(), etf.upper()
+    symbol, etf = ib_symbol(symbol).replace(" ", "."), ib_symbol(etf).replace(" ", ".")
     head, lines, found = [], [], False
     for line in text.splitlines():
         body, hash_, comment = line.partition("#")
@@ -430,7 +436,7 @@ def set_etf(text: str, symbol: str, etf: str) -> str:
         if not words:
             head.append(line)
             continue
-        if words[0].upper() == symbol and not found:
+        if ib_symbol(words[0]) == ib_symbol(symbol) and not found:
             found = True
             words = [symbol, etf]
         if len(words) >= 2:
@@ -443,7 +449,7 @@ def set_etf(text: str, symbol: str, etf: str) -> str:
 
 
 def valid_symbol(s: str) -> bool:
-    return bool(_SYM.match(s.upper()))
+    return bool(_SYM.match(s.upper().replace(" ", ".")))
 
 
 def read_etfs(path: Path) -> dict[str, str]:

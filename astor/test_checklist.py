@@ -132,6 +132,15 @@ def test_universe_etf_column() -> None:
           "BTC\nCAT xli\nXRX\nZTO\n")
 
 
+def test_class_shares_in_ibkrs_spelling() -> None:
+    check("valid either way", (tm.valid_symbol("MOG.A"), tm.valid_symbol("MOG A")), (True, True))
+    check("keyed as IBKR spells it", tm.parse_etfs("MOG.A shld\n"), {"MOG A": "SHLD"})
+    out = tm.set_etf("MOG.A\nNVDA smh\n", "MOG A", "SHLD")
+    check("saved with the dot, its line replaced", out, "MOG.A shld\nNVDA smh\n")
+    from astor.cli import _correl_args
+    check("correl", _correl_args("mog.a ITA,SHLD"), ("MOG A", ["ITA", "SHLD"]))
+
+
 def test_warm_cache_reads_the_etf_as_a_symbol() -> None:
     """warm-cache splits universe.txt on whitespace: the ETF is warmed too,
     so its daily closes are on disk for the MAs."""

@@ -53,6 +53,7 @@ from astor.core.checklist import (
     Checklist,
     correl_lines,
     correlations,
+    ib_symbol,
     read_etfs,
     sleep_briefing,
     valid_symbol,
@@ -1349,7 +1350,7 @@ def _pause_args(words: list[str], resume: bool) -> tuple[list[str] | None, list[
 
 
 def _correl_args(rest: str) -> tuple[str, list[str]] | None:
-    words = rest.upper().replace(",", " ").split()
+    words = [ib_symbol(w) for w in rest.replace(",", " ").split()]
     if len(words) < 2 or not all(valid_symbol(w) for w in words):
         return None
     return words[0], list(dict.fromkeys(w for w in words[1:] if w != words[0]))
@@ -1607,7 +1608,7 @@ async def _live_console(
                 if side is None or not valid_symbol(words[0]):
                     print("  Usage: check SYM l|s  (e.g. 'check NVDA l')")
                     continue
-                checked, warnings = await _show_checklist(driver, scanner, store, words[0].upper(), side)
+                checked, warnings = await _show_checklist(driver, scanner, store, ib_symbol(words[0]), side)
                 if checked is not None:
                     driver.record_checklist(store, run_id, checked, "check", None, warnings)
             elif cmd == "correl":
@@ -1630,7 +1631,7 @@ async def _live_console(
                 if len(words) != 2:
                     print("  Usage: etf SYM ETF  (e.g. 'etf NVDA SMH')")
                     continue
-                print(f"  {await driver.set_etf(words[0].upper(), words[1].upper())}")
+                print(f"  {await driver.set_etf(ib_symbol(words[0]), ib_symbol(words[1]))}")
             elif cmd == "alert":
                 try:
                     specs = parse_alerts(rest)
