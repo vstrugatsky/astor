@@ -417,6 +417,13 @@ def test_an_etf_mapped_to_itself_is_judged_alone() -> None:
     check("a short's AVWAP, and liquid, no complaint", (c.passed, c.judged, c.etf_problem), (2, 2, ""))
 
 
+def test_etf_without_one_shows_the_current() -> None:
+    d = _driver({"NVDA": "SMH", "AMD": "SMH"})
+    check("set", d.etf_of("NVDA"), "NVDA -> SMH")
+    check("an ETF", d.etf_of("SMH"), "SMH: no ETF of its own; it's the ETF for 2 tickers")
+    check("unset", d.etf_of("ORCL"), "ORCL: no ETF -- 'etf ORCL ETF' to set one")
+
+
 def test_warning_names_only_unmapped_and_not_etfs() -> None:
     d = _driver({"NVDA": "SMH"})
     w = d.etf_warning(["NVDA", "SMH", "ANT", "FRVO"])

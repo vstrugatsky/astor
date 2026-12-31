@@ -1288,7 +1288,7 @@ _CONSOLE_COMMANDS = (
     "'alert SYM > P|avwap|ma50|pdh|pdc', 'alert SYM < ...|pdl', 'alert SYM g2r|r2g' (= < pdc, > pdc), 'alert SYM l|s' (a bias: "
     "avwap, pdc, pdh, pdl and reversal alerts its way), 'alert AAPL s, < 345' (on a 1-min close crossing; "
     "re-arms; this session only), 'alerts', 'unalert SYM [> P ...]', "
-    "'check SYM l|s' (the entry checklist and the day's warnings, also shown before buy/sell), 'etf SYM ETF' (the checklist's ETF), "
+    "'check SYM l|s' (the entry checklist and the day's warnings, also shown before buy/sell), 'etf SYM [ETF]' (the checklist's ETF: sets it, or shows it), "
     "'sleep [N]' (last night's score, 4 to 10, for the checklist; saved in tickers.txt), "
     "'correl SYM ETF1,ETF2' (daily-return correlation over the last 200 days, to pick it), "
     "'list', 'quit'.\n"
@@ -1628,8 +1628,11 @@ async def _live_console(
                 print(f"  {driver.set_sleep(rest)}")
             elif cmd == "etf":
                 words = rest.split()
+                if len(words) == 1 and valid_symbol(words[0]):
+                    print(f"  {driver.etf_of(ib_symbol(words[0]))}")
+                    continue
                 if len(words) != 2:
-                    print("  Usage: etf SYM ETF  (e.g. 'etf NVDA SMH')")
+                    print("  Usage: etf SYM [ETF]  (e.g. 'etf NVDA SMH'; 'etf NVDA' shows it)")
                     continue
                 print(f"  {await driver.set_etf(ib_symbol(words[0]), ib_symbol(words[1]))}")
             elif cmd == "alert":

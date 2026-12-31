@@ -1778,6 +1778,16 @@ class LiveDriver:
             _ANSI_RED,
         )
 
+    def etf_of(self, symbol: str) -> str:
+        """`etf SYM`: the ETF it has now, or how to set one."""
+        etf = self.etfs.get(symbol)
+        if etf:
+            return f"{symbol} -> {etf}"
+        used = sum(e == symbol for e in self.etfs.values())
+        if used:
+            return f"{symbol}: no ETF of its own; it's the ETF for {used} ticker{'s' if used > 1 else ''}"
+        return f"{symbol}: no ETF -- 'etf {symbol} ETF' to set one"
+
     async def set_etf(self, symbol: str, etf: str) -> str:
         if not (tm.valid_symbol(symbol) and tm.valid_symbol(etf)):
             return "Usage: etf SYM ETF  (e.g. 'etf NVDA SMH')"
